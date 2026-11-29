@@ -14,6 +14,20 @@ the update.
      "## [x.y] - YYYY-MM-DD" heading just below, so the entries fall under it; then repoint the [Unreleased] link
      and add a link for the new version at the bottom. -->
 
+## [1.3.1] - 2026-11-28
+
+OmniVoice performs sound tags instead of reading them out loud, and a few smaller fixes.
+
+### Fixed
+
+- OmniVoice performs sound tags like `[sigh]` and `[laughter]` instead of saying the words.
+- Labels in the sidebar and the segmented controls no longer flicker in weight as you switch between them.
+- Turning the local API on or off in Settings is more reliable.
+
+### Changed
+
+- The Allo typeface is updated to version 1.1.0, which covers more characters.
+
 ## [1.3] - 2026-11-22
 
 Scripts and AI agents on your Mac can now use Encore, through a local API and an MCP server you turn on in Settings.
@@ -87,7 +101,8 @@ The first release of Encore: local voice AI for Apple Silicon Macs. Everything r
 - Choose from sixteen speech, transcription and voice-changer models, downloaded as you need them.
 - Encore checks for updates and installs them for you.
 
-[Unreleased]: https://github.com/abdeen-labs/encore/compare/v1.3...HEAD
+[Unreleased]: https://github.com/abdeen-labs/encore/compare/v1.3.1...HEAD
+[1.3.1]: https://github.com/abdeen-labs/encore/compare/v1.3...v1.3.1
 [1.3]: https://github.com/abdeen-labs/encore/compare/v1.2...v1.3
 [1.2]: https://github.com/abdeen-labs/encore/compare/v1.1...v1.2
 [1.1]: https://github.com/abdeen-labs/encore/compare/v1.0...v1.1
