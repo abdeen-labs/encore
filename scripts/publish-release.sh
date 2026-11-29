@@ -29,11 +29,10 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 dist="$root/dist"
 # The update host answers /encore/<file> with the object encore/<file> in its bucket.
 bucket=releases
-# wrangler, Cloudflare's CLI, from npm at the version the update host pins. npx fetches it on first use and runs
-# it on Node.js; nothing is installed globally.
-wrangler_version=4.162.0
-cloudflare_account=5066c7b87b14cacd85077043db05ef6e  # the Cloudflare account that holds the bucket
-wrangler() { CLOUDFLARE_ACCOUNT_ID="$cloudflare_account" npx --yes "wrangler@$wrangler_version" "$@"; }
+# wrangler, Cloudflare's CLI, from Homebrew (brew install wrangler), pointed at the Cloudflare account that holds
+# the bucket.
+cloudflare_account=5066c7b87b14cacd85077043db05ef6e
+wrangler() { CLOUDFLARE_ACCOUNT_ID="$cloudflare_account" command wrangler "$@"; }
 app_key=encore
 base_url="https://updates.abdeen.industries/$app_key"
 sparkle_account="${SPARKLE_ACCOUNT:-encore}"
@@ -115,9 +114,9 @@ remote_tag="$(git -C "$root" ls-remote --tags origin | awk -v ref="refs/tags/$ta
 [[ -z "$remote_tag" || "$remote_tag" == "$head" ]] || fail "$tag on origin names another commit."
 
 if [[ "$upload" == 1 ]]; then
-  command -v npx >/dev/null || fail "the uploads run wrangler with npx, which comes with Node.js. UPLOAD=0 stops before uploading."
+  type -P wrangler >/dev/null || fail "the uploads need wrangler (brew install wrangler). UPLOAD=0 stops before uploading."
   wrangler r2 bucket info "$bucket" >/dev/null ||
-    fail "wrangler can't reach the $bucket bucket (its error is above). Sign in with npx wrangler@$wrangler_version login (docs/RELEASING.md, One-time setup), and run again."
+    fail "wrangler can't reach the $bucket bucket (its error is above). Sign in with wrangler login (docs/RELEASING.md, One-time setup), and run again."
   git ls-remote --exit-code "$tap_remote" HEAD >/dev/null ||
     fail "can't reach the Homebrew tap at $tap_remote, which the release pushes to."
 fi
