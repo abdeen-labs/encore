@@ -54,10 +54,9 @@ dark mode, so they sit on mid-tone capsules that read in both.
    - Back up the private key: `generate_keys --account encore -x <file>`, keep the file's contents in your
      password manager, and delete the file. Without it, no update reaches installed copies again. On another Mac,
      `generate_keys --account encore -f <file>` imports it.
-3. **Railway CLI**, signed in (`railway login`) to the account with the `updates` project, and this checkout
-   linked to it: `railway link` in the checkout's root, then the `updates` project, the `production` environment,
-   and the `updates` service. The link is kept in the CLI's settings, not the repo. The script runs each upload
-   through `railway run`, which gives it the bucket's credentials from the update host's service.
+3. **wrangler**, Cloudflare's CLI, signed in to the account with the update host's R2 bucket, `releases`:
+   `npx wrangler@4.162.0 login`. The script runs that pinned version with npx, on Node.js, and uploads with
+   `wrangler r2 object put` under the sign-in, so nothing is installed globally and there is no key pair to keep.
 4. **Push access to the tap** over SSH: `git@github.com:abdeen-labs/homebrew-tap.git`.
 5. **The Python runtime**: `scripts/setup-python-runtime.sh`. It installs the latest packages that satisfy
    `PythonHelper/requirements.txt`; run it again before a release to ship newer ones, and test a build with them.

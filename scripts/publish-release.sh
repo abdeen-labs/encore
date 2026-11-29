@@ -11,8 +11,8 @@
 # failure, run it again: the DMG in dist/ is reused while it holds the same app, a DMG already uploaded is kept
 # when it matches, and the appcast's entry for this version is replaced.
 #
-# The uploads run through the Railway CLI, signed in and with this checkout linked to the updates project, which
-# gives them the bucket's credentials from the update host's service.
+# The uploads run through wrangler, Cloudflare's CLI, signed in to the account with the update host's bucket. The
+# sign-in is their only access: there is no key pair.
 #
 # Environment:
 #   SPARKLE_ACCOUNT  The Keychain account of Sparkle's private key (default: encore).
@@ -27,7 +27,13 @@ set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 dist="$root/dist"
-# The update host answers /encore/<file> with the bucket's object encore/<file>.
+# The update host answers /encore/<file> with the object encore/<file> in its bucket.
+bucket=releases
+# wrangler, Cloudflare's CLI, from npm at the version the update host pins. npx fetches it on first use and runs
+# it on Node.js; nothing is installed globally.
+wrangler_version=4.162.0
+cloudflare_account=5066c7b87b14cacd85077043db05ef6e  # the Cloudflare account that holds the bucket
+wrangler() { CLOUDFLARE_ACCOUNT_ID="$cloudflare_account" npx --yes "wrangler@$wrangler_version" "$@"; }
 app_key=encore
 base_url="https://updates.abdeen.industries/$app_key"
 sparkle_account="${SPARKLE_ACCOUNT:-encore}"
@@ -52,12 +58,6 @@ cleanup() {
   rm -rf "$work"
 }
 trap cleanup EXIT
-
-# Runs a command with the variables of the update host's service, from the Railway project this checkout is
-# linked to (docs/RELEASING.md, One-time setup): BUCKET, ACCESS_KEY_ID, SECRET_ACCESS_KEY, and ENDPOINT.
-with_bucket() {
-  (cd "$root" && railway run --environment production --service updates -- "$@")
-}
 
 read_plist() {
   /usr/libexec/PlistBuddy -c "Print :$2" "$1/Contents/Info.plist" 2>/dev/null || true
@@ -115,9 +115,9 @@ remote_tag="$(git -C "$root" ls-remote --tags origin | awk -v ref="refs/tags/$ta
 [[ -z "$remote_tag" || "$remote_tag" == "$head" ]] || fail "$tag on origin names another commit."
 
 if [[ "$upload" == 1 ]]; then
-  command -v railway >/dev/null || fail "the uploads need the Railway CLI (brew install railway). UPLOAD=0 stops before uploading."
-  with_bucket /bin/sh -c '[ -n "$BUCKET" ] && [ -n "$ACCESS_KEY_ID" ] && [ -n "$SECRET_ACCESS_KEY" ]' ||
-    fail "Railway didn't give the bucket's credentials. Sign in with railway login, link this checkout (docs/RELEASING.md, One-time setup), and run again."
+  command -v npx >/dev/null || fail "the uploads run wrangler with npx, which comes with Node.js. UPLOAD=0 stops before uploading."
+  wrangler r2 bucket info "$bucket" >/dev/null ||
+    fail "wrangler can't reach the $bucket bucket (its error is above). Sign in with npx wrangler@$wrangler_version login (docs/RELEASING.md, One-time setup), and run again."
   git ls-remote --exit-code "$tap_remote" HEAD >/dev/null ||
     fail "can't reach the Homebrew tap at $tap_remote, which the release pushes to."
 fi
@@ -145,7 +145,7 @@ status="$(curl --silent --show-error --location --output "$appcast" --write-out 
   fail "can't reach $base_url/appcast.xml"
 case "$status" in
   200) ;;
-  403 | 404)
+  404)
     [[ "${FIRST_RELEASE:-0}" == 1 ]] ||
       fail "$base_url/appcast.xml doesn't exist. For the first release only, run with FIRST_RELEASE=1."
     rm -f "$appcast"
@@ -240,24 +240,11 @@ if [[ "$upload" != 1 ]]; then
   exit 0
 fi
 
-# Uploads a file to the bucket's encore/<name>. Only the upload sees the bucket's credentials, and the key pair
-# goes to curl on stdin, so the secret never shows in ps.
+# Uploads a file to the bucket's encore/<name>, with its Content-Type and, if given, its Cache-Control.
 put() {
-  with_bucket /bin/bash -c '
-    set -euo pipefail
-    file="$1" key="$2" type="$3" cache="$4"
-    endpoint="${ENDPOINT:-https://t3.storageapi.dev}"
-    endpoint="${endpoint#https://}"
-    endpoint="${endpoint%%/*}"
-    headers=(--header "Content-Type: $type")
-    [[ -z "$cache" ]] || headers+=(--header "Cache-Control: $cache")
-    printf "user = \"%s:%s\"\n" "$ACCESS_KEY_ID" "$SECRET_ACCESS_KEY" |
-      curl --config - --fail-with-body --silent --show-error \
-        --aws-sigv4 "aws:amz:auto:s3" \
-        "${headers[@]}" \
-        --upload-file "$file" \
-        "https://$BUCKET.$endpoint/$key"
-  ' put "$1" "$app_key/$2" "$3" "${4:-}"
+  local options=(--remote --file "$1" --content-type "$3")
+  [[ -z "${4:-}" ]] || options+=(--cache-control "$4")
+  wrangler r2 object put "$bucket/$app_key/$2" "${options[@]}" >/dev/null
 }
 
 # Whether the update host serves exactly this file as <name>.
@@ -274,7 +261,7 @@ case "$status" in
       fail "$base_url/$dmg_name is already published and isn't dist/$dmg_name. Bump the version rather than replace a published DMG."
     echo "$dmg_name is already uploaded."
     ;;
-  403 | 404)
+  404)
     echo "Uploading $dmg_name"
     put "$dmg" "$dmg_name" application/octet-stream || fail "uploading $dmg_name failed"
     served "$dmg_name" "$dmg" || fail "$base_url/$dmg_name doesn't serve the DMG just uploaded"
