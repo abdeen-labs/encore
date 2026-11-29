@@ -816,6 +816,10 @@ struct CreditsSheet: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .scrollIndicators(.automatic)
+            // Bleed into the sheet's gutters so the scroll bar sits beside the license column,
+            // not on top of it; the content margins keep the rows aligned with the header.
+            .contentMargins(.horizontal, Theme.Space.xl, for: .scrollContent)
+            .padding(.horizontal, -Theme.Space.xl)
             .frame(maxHeight: 380)
         } actions: {
             Button("Done") { dismiss() }
