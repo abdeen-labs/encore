@@ -14,6 +14,10 @@ the update.
      "## [x.y] - YYYY-MM-DD" heading just below, so the entries fall under it; then repoint the [Unreleased] link
      and add a link for the new version at the bottom. -->
 
+### Changed
+
+- The Allo typeface is updated to version 1.2.2, with Cyrillic letters, cleaner stroke ends and tighter spacing at text sizes.
+
 ## [1.3.1] - 2026-11-28
 
 OmniVoice performs sound tags instead of reading them out loud, and a few smaller fixes.
