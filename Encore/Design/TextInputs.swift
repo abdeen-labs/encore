@@ -147,18 +147,20 @@ struct ScriptEditor: View {
                     .foregroundStyle(.textPrimary)
                     .scrollContentBackground(.hidden)
                     .scrollIndicators(.automatic)
-                    .contentMargins(.horizontal, 12, for: .scrollContent)
-                    .contentMargins(.vertical, 12, for: .scrollContent)
                     .focused($isFocused)
                     .tint(.tangerine)
                 if text.isEmpty {
+                    // The text view sets its lines 5 pt in from its edge; the placeholder starts where they do.
                     Text(placeholder)
                         .textRole(.script, color: .textTertiary)
-                        .padding(.horizontal, 17)
-                        .padding(.top, 12)
+                        .padding(.leading, 5)
                         .allowsHitTesting(false)
                 }
             }
+            // The editor's own content margins don't reach the text on macOS, so the text sat in the corner of the
+            // well. Inset the whole editor instead.
+            .padding(.horizontal, 9)
+            .padding(.vertical, 10)
             .frame(minHeight: minHeight, idealHeight: minHeight)
             if showsStats {
                 HStack(spacing: Theme.Space.l) {
