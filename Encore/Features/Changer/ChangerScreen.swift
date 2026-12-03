@@ -334,6 +334,7 @@ private struct ComparisonCard: View {
     let result: ChangerModel.Result
     @State private var scrub: TimeInterval?
     @State private var originalScrub: TimeInterval?
+    @State private var pendingDelete: GenerationRecord?
 
     private var active: PlaybackTrack { model.side == .original ? (result.original ?? result.track) : result.track }
 
@@ -359,6 +360,9 @@ private struct ComparisonCard: View {
                         .help("Flip between them: playback continues from the same moment")
                 }
                 AudioExportMenu(source: result.track.source, suggestedName: result.record.title)
+                Button("Delete…", systemImage: "trash") { pendingDelete = result.record }
+                    .buttonStyle(.icon).controlSize(.small)
+                    .help("Delete this conversion")
                 Button("Close", systemImage: "xmark") { withStageAnimation { model.dismissResult() } }
                     .buttonStyle(.icon).controlSize(.small)
             }
@@ -378,6 +382,7 @@ private struct ComparisonCard: View {
         }
         .padding(Theme.Space.l)
         .surface(.card)
+        .deleteConversionDialog($pendingDelete) { r in withStageAnimation { model.delete(r.id) } }
         .task(id: result.original?.url) { await result.original?.loadPeaks() }
         .task(id: result.track.url) { await result.track.loadPeaks() }
     }
@@ -405,6 +410,7 @@ private struct ComparisonCard: View {
 private struct RecentConversions: View {
     let model: ChangerModel
     @Environment(Router.self) private var router
+    @State private var pendingDelete: GenerationRecord?
 
     var body: some View {
         let items = model.recent.filter { $0.id != model.result?.record.id }
@@ -436,10 +442,29 @@ private struct RecentConversions: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(RowButtonStyle())
+                        .contextMenu {
+                            Button("Show in Finder", systemImage: "folder") { AudioExportActions.revealInFinder(r.audioURL) }
+                            Divider()
+                            Button("Delete…", systemImage: "trash", role: .destructive) { pendingDelete = r }
+                        }
                     }
                 }
             }
             .padding(.top, Theme.Space.s)
+            .deleteConversionDialog($pendingDelete) { r in withStageAnimation { model.delete(r.id) } }
+        }
+    }
+}
+
+private extension View {
+    /// The same confirmation Studio uses for a take: the item leaves History, its audio goes to the Trash.
+    func deleteConversionDialog(_ record: Binding<GenerationRecord?>, onDelete: @escaping (GenerationRecord) -> Void) -> some View {
+        confirmationDialog(record.wrappedValue.map { "Delete “\($0.title)”?" } ?? "Delete this conversion?",
+                           isPresented: Binding(get: { record.wrappedValue != nil }, set: { if !$0 { record.wrappedValue = nil } }),
+                           presenting: record.wrappedValue) { r in
+            Button("Delete conversion", role: .destructive) { onDelete(r) }
+        } message: { _ in
+            Text("It's removed from History, and its audio file goes to the Trash.")
         }
     }
 }

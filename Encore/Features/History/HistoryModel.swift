@@ -231,6 +231,12 @@ final class HistoryModel {
     func confirmDelete() async throws -> Int {
         let ids = pendingDelete
         pendingDelete = []
+        return try await delete(ids)
+    }
+
+    /// Deletes exactly these items. The sheet takes the ids before it dismisses: dismissing clears `pendingDelete`.
+    @discardableResult
+    func delete(_ ids: [UUID]) async throws -> Int {
         guard !ids.isEmpty else { return 0 }
         try await store.delete(ids)
         selection.subtract(ids)

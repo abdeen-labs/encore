@@ -275,6 +275,12 @@ final class ChangerModel {
         Task { try? await service.history.setFavorite(!item.favorite, for: item.id) }
     }
 
+    /// Deletes a conversion: it leaves History and its audio file goes to the Trash. Closes it if it's showing.
+    func delete(_ id: UUID) {
+        if result?.record.id == id { dismissResult() }
+        Task { try? await service.history.delete([id]) }
+    }
+
     // MARK: Recent
 
     private func observeRecent() {

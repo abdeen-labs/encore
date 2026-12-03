@@ -631,9 +631,11 @@ struct HistoryDeleteSheet: View {
                 .buttonStyle(.ghost)
                 .keyboardShortcut(.cancelAction)
             Button(n == 1 ? "Delete" : "Delete \(n) items", systemImage: "trash") {
+                // Take the ids now: dismissing clears `pendingDelete` before the task runs.
+                let ids = model.pendingDelete
                 Task {
                     do {
-                        let count = try await model.confirmDelete()
+                        let count = try await model.delete(ids)
                         let deleted = count == 1 ? "Deleted" : "Deleted \(count) items"
                         toasts.show(audio > 0 ? "\(deleted), audio moved to the Trash" : deleted, symbol: "trash")
                     } catch {
