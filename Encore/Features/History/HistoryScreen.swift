@@ -598,14 +598,21 @@ struct HistoryDeleteSheet: View {
     let model: HistoryModel
     @Environment(ToastCenter.self) private var toasts
     @Environment(\.dismiss) private var dismiss
+    /// What the sheet opened with. Dismissing clears `pendingDelete` and the delete drops the rows
+    /// while the sheet is still animating out, so reading the model live would flash "Delete 0 items?".
+    @State private var ids: [HistoryItem.ID]
+    @State private var items: [HistoryItem]
 
-    private var items: [HistoryItem] {
-        let ids = Set(model.pendingDelete)
-        return model.items.filter { ids.contains($0.id) }
+    init(model: HistoryModel) {
+        self.model = model
+        let ids = model.pendingDelete
+        let wanted = Set(ids)
+        _ids = State(initialValue: ids)
+        _items = State(initialValue: model.items.filter { wanted.contains($0.id) })
     }
 
     var body: some View {
-        let n = model.pendingDelete.count
+        let n = ids.count
         let audio = items.filter { $0.generation != nil }.count
         SheetContainer(title: n == 1 ? "Delete “\(items.first?.title ?? "this item")”?" : "Delete \(n) items?",
                        subtitle: subtitle(n: n, audio: audio)) {
@@ -631,8 +638,6 @@ struct HistoryDeleteSheet: View {
                 .buttonStyle(.ghost)
                 .keyboardShortcut(.cancelAction)
             Button(n == 1 ? "Delete" : "Delete \(n) items", systemImage: "trash") {
-                // Take the ids now: dismissing clears `pendingDelete` before the task runs.
-                let ids = model.pendingDelete
                 Task {
                     do {
                         let count = try await model.delete(ids)
