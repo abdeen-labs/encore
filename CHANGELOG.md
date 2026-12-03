@@ -16,7 +16,7 @@ the update.
 
 ## [1.3.2] - 2026-12-03
 
-Delete voice changes right from the Changer, and deleting from History is fixed.
+Delete voice changes right from the Changer, a fix for deleting from History, and a few smaller touches.
 
 ### Added
 
@@ -26,6 +26,7 @@ Delete voice changes right from the Changer, and deleting from History is fixed.
 ### Fixed
 
 - Deleting from History now removes the items, instead of saying "Deleted 0 items" and leaving them in place.
+- In Settings' Credits, the scroll bar no longer covers the license column.
 
 ### Changed
 
