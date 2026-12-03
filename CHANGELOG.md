@@ -14,6 +14,19 @@ the update.
      "## [x.y] - YYYY-MM-DD" heading just below, so the entries fall under it; then repoint the [Unreleased] link
      and add a link for the new version at the bottom. -->
 
+## [1.3.2] - 2026-12-03
+
+Delete voice changes right from the Changer, and deleting from History is fixed.
+
+### Added
+
+- Delete a voice change from the Changer: use the trash button on the result, or right-click an earlier conversion.
+  Its audio file goes to the Trash.
+
+### Fixed
+
+- Deleting from History now removes the items, instead of saying "Deleted 0 items" and leaving them in place.
+
 ### Changed
 
 - The Allo typeface is updated to version 1.2.2, with Cyrillic letters, cleaner stroke ends and tighter spacing at text sizes.
@@ -105,7 +118,8 @@ The first release of Encore: local voice AI for Apple Silicon Macs. Everything r
 - Choose from sixteen speech, transcription and voice-changer models, downloaded as you need them.
 - Encore checks for updates and installs them for you.
 
-[Unreleased]: https://github.com/abdeen-labs/encore/compare/v1.3.1...HEAD
+[Unreleased]: https://github.com/abdeen-labs/encore/compare/v1.3.2...HEAD
+[1.3.2]: https://github.com/abdeen-labs/encore/compare/v1.3.1...v1.3.2
 [1.3.1]: https://github.com/abdeen-labs/encore/compare/v1.3...v1.3.1
 [1.3]: https://github.com/abdeen-labs/encore/compare/v1.2...v1.3
 [1.2]: https://github.com/abdeen-labs/encore/compare/v1.1...v1.2
