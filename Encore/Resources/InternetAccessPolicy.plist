@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>ApplicationDescription</key>
+	<string>Encore is local voice AI for the Mac: text to speech, voice cloning, voice design, voice changing, and transcription, all on your own machine. Nothing you type, record, or generate leaves your Mac. Encore goes online only to download models and check for updates.</string>
+	<key>Website</key>
+	<string>https://encore.abdeen.dev</string>
+	<key>Connections</key>
+	<array>
+		<dict>
+			<key>IsIncoming</key>
+			<false/>
+			<key>Host</key>
+			<string>huggingface.co, *.huggingface.co, *.hf.co</string>
+			<key>NetworkProtocol</key>
+			<string>TCP</string>
+			<key>Port</key>
+			<string>443</string>
+			<key>Relevance</key>
+			<string>Essential</string>
+			<key>Purpose</key>
+			<string>Looks up and downloads the speech models you pick from Hugging Face, including their files, sizes, and licenses. If you add a Hugging Face token for a gated model, Encore also checks that the token works and shows your account name and picture.</string>
+			<key>DenyConsequences</key>
+			<string>If you deny these connections, Encore can't download models, and it can't make speech or transcribe without one. Models you already downloaded keep working offline.</string>
+		</dict>
+		<dict>
+			<key>IsIncoming</key>
+			<false/>
+			<key>Host</key>
+			<string>updates.abdeen.industries</string>
+			<key>NetworkProtocol</key>
+			<string>TCP</string>
+			<key>Port</key>
+			<string>443</string>
+			<key>Purpose</key>
+			<string>Checks for a new version of Encore and downloads it when you choose to update. Encore asks before checking automatically, and a check sends only Encore's version.</string>
+			<key>DenyConsequences</key>
+			<string>If you deny these connections, Encore can't check for or download updates. Everything else works as before.</string>
+		</dict>
+		<dict>
+			<key>IsIncoming</key>
+			<true/>
+			<key>Host</key>
+			<string>127.0.0.1</string>
+			<key>NetworkProtocol</key>
+			<string>TCP</string>
+			<key>Purpose</key>
+			<string>Answers scripts and AI agents on this Mac through the optional local API and MCP server (Settings → Local API, port 7171 unless you change it). It's off until you turn it on, and it only accepts connections from this Mac.</string>
+			<key>DenyConsequences</key>
+			<string>If you deny these connections, apps on your Mac can't use Encore's local API or MCP server.</string>
+		</dict>
+	</array>
+</dict>
+</plist>
