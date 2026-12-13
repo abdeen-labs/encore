@@ -11,8 +11,8 @@
 # failure, run it again: the DMG in dist/ is reused while it holds the same app, a DMG already uploaded is kept
 # when it matches, and the appcast's entry for this version is replaced.
 #
-# The uploads run through wrangler, Cloudflare's CLI, signed in to the account with the update host's bucket. The
-# sign-in is their only access: there is no key pair.
+# The uploads run through cf, Cloudflare's CLI, signed in to the account with the update host's bucket. The sign-in
+# is their only access: there is no key pair.
 #
 # Environment:
 #   SPARKLE_ACCOUNT  The Keychain account of Sparkle's private key (default: encore).
@@ -29,10 +29,10 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 dist="$root/dist"
 # The update host answers /encore/<file> with the object encore/<file> in its bucket.
 bucket=releases
-# wrangler, Cloudflare's CLI, from Homebrew (brew install wrangler), pointed at the Cloudflare account that holds
-# the bucket.
+# cf, Cloudflare's CLI, from Homebrew (brew install cloudflare-cli), pointed at the Cloudflare account that holds the
+# bucket. --quiet drops the banner it prints on a terminal; errors still print.
 cloudflare_account=5066c7b87b14cacd85077043db05ef6e
-wrangler() { CLOUDFLARE_ACCOUNT_ID="$cloudflare_account" command wrangler "$@"; }
+cf() { CLOUDFLARE_ACCOUNT_ID="$cloudflare_account" command cf --quiet "$@"; }
 app_key=encore
 base_url="https://updates.abdeen.industries/$app_key"
 sparkle_account="${SPARKLE_ACCOUNT:-encore}"
@@ -114,9 +114,9 @@ remote_tag="$(git -C "$root" ls-remote --tags origin | awk -v ref="refs/tags/$ta
 [[ -z "$remote_tag" || "$remote_tag" == "$head" ]] || fail "$tag on origin names another commit."
 
 if [[ "$upload" == 1 ]]; then
-  type -P wrangler >/dev/null || fail "the uploads need wrangler (brew install wrangler). UPLOAD=0 stops before uploading."
-  wrangler r2 bucket info "$bucket" >/dev/null ||
-    fail "wrangler can't reach the $bucket bucket (its error is above). Sign in with wrangler login (docs/RELEASING.md, One-time setup), and run again."
+  type -P cf >/dev/null || fail "the uploads need cf (brew install cloudflare-cli). UPLOAD=0 stops before uploading."
+  cf r2 buckets get "$bucket" >/dev/null ||
+    fail "cf can't reach the $bucket bucket (its error is above). Sign in with cf auth login (docs/RELEASING.md, One-time setup), and run again."
   git ls-remote --exit-code "$tap_remote" HEAD >/dev/null ||
     fail "can't reach the Homebrew tap at $tap_remote, which the release pushes to."
 fi
@@ -239,11 +239,10 @@ if [[ "$upload" != 1 ]]; then
   exit 0
 fi
 
-# Uploads a file to the bucket's encore/<name>, with its Content-Type and, if given, its Cache-Control.
+# Uploads a file to the bucket's encore/<name>, with its Content-Type. The update host serves the appcast with
+# Cache-Control: no-cache itself. cf sends the file in one request, which takes at most 300 MB.
 put() {
-  local options=(--remote --file "$1" --content-type "$3")
-  [[ -z "${4:-}" ]] || options+=(--cache-control "$4")
-  wrangler r2 object put "$bucket/$app_key/$2" "${options[@]}" >/dev/null
+  cf r2 objects put "$app_key/$2" --bucket-name "$bucket" --file "$1" --content-type "$3" >/dev/null
 }
 
 # Whether the update host serves exactly this file as <name>.
@@ -269,7 +268,7 @@ case "$status" in
 esac
 
 echo "Uploading appcast.xml"
-put "$appcast" appcast.xml application/xml no-cache || fail "uploading appcast.xml failed"
+put "$appcast" appcast.xml application/xml || fail "uploading appcast.xml failed"
 served appcast.xml "$appcast" || fail "$base_url/appcast.xml doesn't serve the appcast just uploaded"
 
 git -C "$root" rev-parse -q --verify "refs/tags/$tag" >/dev/null ||
