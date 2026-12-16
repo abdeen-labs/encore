@@ -128,7 +128,7 @@ public enum AudioExporter {
             while offset < samples.count {
                 try Task.checkCancellation()
                 let end = min(samples.count, offset + progressChunk)
-                try writer.append(Array(samples[offset..<end]))
+                try writer.append(samples[offset..<end])
                 offset = end
                 progress(Double(offset) / Double(samples.count))
             }
@@ -232,6 +232,8 @@ public final class WAVWriter {
     private let handle: FileHandle
     private var finished = false
     private var ditherPhase = 0
+    private var scaledScratch: [Float] = []
+    private var encodeScratch: [UInt8] = []
     /// TPDF dither values in LSBs (sum of two uniform ±0.5), long enough that its period is inaudible.
     private static let dither: [Float] = {
         var x: UInt32 = 0x9E37_79B9
@@ -255,40 +257,62 @@ public final class WAVWriter {
     deinit { try? finish() }
 
     public func append(_ samples: [Float]) throws {
-        guard !finished, !samples.isEmpty else { return }
-        let bytes = samples.count * encoding.bytesPerSample
-        guard UInt64(framesWritten + samples.count) * UInt64(encoding.bytesPerSample) + 44 < UInt64(UInt32.max) else {
+        try samples.withUnsafeBufferPointer { try append($0) }
+    }
+
+    public func append(_ samples: ArraySlice<Float>) throws {
+        try samples.withUnsafeBufferPointer { try append($0) }
+    }
+
+    public func append(_ samples: UnsafeBufferPointer<Float>) throws {
+        let n = samples.count
+        guard !finished, n > 0, let srcBase = samples.baseAddress else { return }
+        let bytes = n * encoding.bytesPerSample
+        guard UInt64(framesWritten + n) * UInt64(encoding.bytesPerSample) + 44 < UInt64(UInt32.max) else {
             throw AudioError.writeFailed(path: url.path, reason: "WAV files can't exceed 4 GB.")
         }
-        var data = Data(count: bytes)
-        data.withUnsafeMutableBytes { raw in
+        if encoding == .float32 {
+            do {
+                try handle.write(contentsOf: UnsafeRawBufferPointer(samples))
+            } catch {
+                throw AudioError.writeFailed(path: url.path, reason: error.localizedDescription)
+            }
+            framesWritten += n
+            return
+        }
+        if encodeScratch.count < bytes { encodeScratch = [UInt8](repeating: 0, count: bytes) }
+        encodeScratch.withUnsafeMutableBytes { fullRaw in
+            let raw = UnsafeMutableRawBufferPointer(start: fullRaw.baseAddress, count: bytes)
             switch encoding {
             case .float32:
-                samples.withUnsafeBytes { raw.copyMemory(from: $0) }
+                break
             case .pcm16:
                 // Scale, add TPDF dither (±1 LSB) from a precomputed table, clip, round — all vectorized.
-                let n = samples.count
-                var scaled = [Float](repeating: 0, count: n)
+                if scaledScratch.count < n { scaledScratch = [Float](repeating: 0, count: n) }
                 var scale: Float = 32_767
                 var done = 0
-                while done < n {
-                    let take = min(n - done, Self.dither.count - ditherPhase)
-                    samples.withUnsafeBufferPointer { src in
-                        Self.dither.withUnsafeBufferPointer { d in
-                            vDSP_vsma(src.baseAddress! + done, 1, &scale, d.baseAddress! + ditherPhase, 1,
-                                      &scaled[done], 1, vDSP_Length(take))
+                scaledScratch.withUnsafeMutableBufferPointer { scaledBuf in
+                    let scaledBase = scaledBuf.baseAddress!
+                    Self.dither.withUnsafeBufferPointer { d in
+                        let dBase = d.baseAddress!
+                        let dCount = d.count
+                        while done < n {
+                            let take = min(n - done, dCount - ditherPhase)
+                            vDSP_vsma(srcBase + done, 1, &scale, dBase + ditherPhase, 1,
+                                      scaledBase + done, 1, vDSP_Length(take))
+                            done += take
+                            ditherPhase += take
+                            if ditherPhase == dCount { ditherPhase = 0 }
                         }
                     }
-                    done += take
-                    ditherPhase = (ditherPhase + take) % Self.dither.count
+                    var lo: Float = -32_768, hi: Float = 32_767
+                    vDSP_vclip(scaledBase, 1, &lo, &hi, scaledBase, 1, vDSP_Length(n))
+                    vDSP_vfixr16(scaledBase, 1, raw.bindMemory(to: Int16.self).baseAddress!, 1, vDSP_Length(n))
                 }
-                var lo: Float = -32_768, hi: Float = 32_767
-                vDSP_vclip(scaled, 1, &lo, &hi, &scaled, 1, vDSP_Length(n))
-                vDSP_vfixr16(scaled, 1, raw.bindMemory(to: Int16.self).baseAddress!, 1, vDSP_Length(n))
             case .pcm24:
-                let out = raw.bindMemory(to: UInt8.self)
-                for i in 0..<samples.count {
-                    let s = samples[i].isNaN ? 0 : Double(samples[i])
+                let out = raw.bindMemory(to: UInt8.self).baseAddress!
+                for i in 0..<n {
+                    let s = srcBase[i].isNaN ? 0 : Double(srcBase[i])
                     let v = Int32(max(-8_388_608, min(8_388_607, (s * 8_388_607).rounded())))
                     out[3 * i] = UInt8(truncatingIfNeeded: v)
                     out[3 * i + 1] = UInt8(truncatingIfNeeded: v >> 8)
@@ -296,10 +320,14 @@ public final class WAVWriter {
                 }
             }
         }
-        do { try handle.write(contentsOf: data) } catch {
+        do {
+            try encodeScratch.withUnsafeBytes { fullRaw in
+                try handle.write(contentsOf: UnsafeRawBufferPointer(start: fullRaw.baseAddress, count: bytes))
+            }
+        } catch {
             throw AudioError.writeFailed(path: url.path, reason: error.localizedDescription)
         }
-        framesWritten += samples.count
+        framesWritten += n
     }
 
     /// Patches the header with the final sizes and closes the file. Safe to call twice.

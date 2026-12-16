@@ -65,6 +65,159 @@ public struct HubLocalStore: Sendable {
         combine(variant.allRepos.map { repoStatus($0, revision: variant.revision(for: $0), patterns: variant.allowPatterns(for: $0)) })
     }
 
+    /// Batch status for many variants from disk only, deduplicating shared repo commits, tree JSON parses,
+    /// directory enumerations, and `stat()` calls across variants and companion repos — and scanning unique
+    /// repo queries concurrently across CPU cores.
+    public func statuses(of variants: [ModelVariant]) -> [HubVariantStatus] {
+        guard variants.count > 1 else {
+            return variants.map { status(of: $0) }
+        }
+        // Deduplicate unique (repo, revision, patterns) queries across all variants.
+        var uniqueQueries: [ScanCache.RepoQuery] = []
+        var queryIndex: [ScanCache.RepoQuery: Int] = [:]
+        var variantQueries: [[Int]] = []
+        variantQueries.reserveCapacity(variants.count)
+        for variant in variants {
+            var indices: [Int] = []
+            indices.reserveCapacity(variant.allRepos.count)
+            for repo in variant.allRepos {
+                let q = ScanCache.RepoQuery(repo: repo, revision: variant.revision(for: repo), patterns: variant.allowPatterns(for: repo))
+                if let idx = queryIndex[q] {
+                    indices.append(idx)
+                } else {
+                    let idx = uniqueQueries.count
+                    queryIndex[q] = idx
+                    uniqueQueries.append(q)
+                    indices.append(idx)
+                }
+            }
+            variantQueries.append(indices)
+        }
+
+        // Preload unique (repo, revision) commits and tree files in parallel, then evaluate each unique query in parallel.
+        var uniqueRepoRevs: [ScanCache.RepoRev] = []
+        var repoRevSet = Set<ScanCache.RepoRev>()
+        for q in uniqueQueries {
+            let rr = ScanCache.RepoRev(repo: q.repo, revision: q.revision)
+            if repoRevSet.insert(rr).inserted { uniqueRepoRevs.append(rr) }
+        }
+
+        struct PreloadedRepo: Sendable {
+            var commit: String?
+            var treeFiles: [HubRepoFile]?
+            var blobBytes: Int64?
+            var snapshotFiles: [(path: String, size: Int64)]?
+        }
+        let preloaded = UnsafeMutableBufferPointer<PreloadedRepo?>.allocate(capacity: uniqueRepoRevs.count)
+        preloaded.initialize(repeating: nil)
+        defer { preloaded.deinitialize(); preloaded.deallocate() }
+
+        let storeCopy = self
+        DispatchQueue.concurrentPerform(iterations: uniqueRepoRevs.count) { i in
+            let rr = uniqueRepoRevs[i]
+            if let commit = storeCopy.layout.localCommit(rr.repo, revision: rr.revision) {
+                if let files = storeCopy.trees.files(repo: rr.repo, commit: commit) {
+                    preloaded[i] = PreloadedRepo(commit: commit, treeFiles: files)
+                } else {
+                    let listed = storeCopy.snapshotFiles(storeCopy.layout.snapshotDirectory(rr.repo, commit: commit))
+                    preloaded[i] = PreloadedRepo(commit: commit, snapshotFiles: listed)
+                }
+            } else {
+                preloaded[i] = PreloadedRepo(commit: nil, blobBytes: storeCopy.blobBytes(rr.repo))
+            }
+        }
+        var preloadedByRev: [ScanCache.RepoRev: PreloadedRepo] = [:]
+        preloadedByRev.reserveCapacity(uniqueRepoRevs.count)
+        for i in 0..<uniqueRepoRevs.count {
+            if let p = preloaded[i] { preloadedByRev[uniqueRepoRevs[i]] = p }
+        }
+
+        let results = UnsafeMutableBufferPointer<HubRepoStatus?>.allocate(capacity: uniqueQueries.count)
+        results.initialize(repeating: nil)
+        defer { results.deinitialize(); results.deallocate() }
+        let preloadedMap = preloadedByRev
+
+        DispatchQueue.concurrentPerform(iterations: uniqueQueries.count) { i in
+            let q = uniqueQueries[i]
+            let rr = ScanCache.RepoRev(repo: q.repo, revision: q.revision)
+            let pre = preloadedMap[rr]
+            guard let commit = pre?.commit else {
+                results[i] = HubRepoStatus(repo: q.repo, revision: q.revision, commit: nil, snapshotDirectory: nil,
+                                           isVerified: false, isComplete: false, requiredFiles: 0, presentFiles: 0,
+                                           requiredBytes: nil, presentBytes: pre?.blobBytes ?? 0, missingFiles: [])
+                return
+            }
+            let snapshot = storeCopy.layout.snapshotDirectory(q.repo, commit: commit)
+            guard let all = pre?.treeFiles else {
+                let present = (pre?.snapshotFiles ?? []).filter { HubGlob.matches($0.path, allow: q.patterns) }
+                results[i] = HubRepoStatus(repo: q.repo, revision: q.revision, commit: commit, snapshotDirectory: snapshot,
+                                           isVerified: false, isComplete: false, requiredFiles: 0, presentFiles: present.count,
+                                           requiredBytes: nil, presentBytes: present.reduce(0) { $0 + $1.size }, missingFiles: [])
+                return
+            }
+            let required = all.filter { HubGlob.matches($0.path, allow: q.patterns) }
+            var presentFiles = 0
+            var presentBytes: Int64 = 0
+            var missing: [String] = []
+            for file in required {
+                switch storeCopy.fileState(q.repo, commit: commit, file: file) {
+                case .linked: presentFiles += 1; presentBytes += file.size
+                case .blobOnly: presentBytes += file.size; missing.append(file.path)
+                case .partial(let n): presentBytes += n; missing.append(file.path)
+                case .missing: missing.append(file.path)
+                }
+            }
+            results[i] = HubRepoStatus(repo: q.repo, revision: q.revision, commit: commit, snapshotDirectory: snapshot,
+                                       isVerified: true, isComplete: missing.isEmpty, requiredFiles: required.count,
+                                       presentFiles: presentFiles, requiredBytes: required.reduce(0) { $0 + $1.size },
+                                       presentBytes: presentBytes, missingFiles: Array(missing.prefix(20)))
+        }
+
+        return variantQueries.map { indices in
+            combine(indices.compactMap { results[$0] })
+        }
+    }
+
+    /// Batch status with optional online tree fetching for unverified snapshots: fetches missing trees
+    /// concurrently per unique `(repo, commit)` before computing statuses with a shared scan cache.
+    public func statuses(of variants: [ModelVariant], service: HubService) async -> [HubVariantStatus] {
+        // Collect unique (repo, commit) pairs that have a snapshot on disk but no cached tree yet.
+        struct RepoCommit: Hashable, Sendable { var repo: String; var commit: String }
+        var toFetch = Set<RepoCommit>()
+        var localCommits: [String: String?] = [:]
+        for variant in variants {
+            for repo in variant.allRepos {
+                let rev = variant.revision(for: repo)
+                let key = "\(repo)#\(rev)"
+                let commit: String?
+                if let cached = localCommits[key] {
+                    commit = cached
+                } else {
+                    let c = layout.localCommit(repo, revision: rev)
+                    localCommits[key] = c
+                    commit = c
+                }
+                if let commit, trees.files(repo: repo, commit: commit) == nil,
+                   FileManager.default.fileExists(atPath: layout.snapshotDirectory(repo, commit: commit).path) {
+                    toFetch.insert(RepoCommit(repo: repo, commit: commit))
+                }
+            }
+        }
+        if !toFetch.isEmpty {
+            let treesCache = self.trees
+            await withTaskGroup(of: Void.self) { group in
+                for item in toFetch {
+                    group.addTask {
+                        if let files = try? await service.listFiles(repo: item.repo, commit: item.commit) {
+                            treesCache.save(files, repo: item.repo, commit: item.commit)
+                        }
+                    }
+                }
+            }
+        }
+        return statuses(of: variants)
+    }
+
     /// Status, fetching any file list not yet recorded in the cache's `trees/` (e.g. models
     /// downloaded by older huggingface_hub versions). Network failures leave that repo unverified.
     public func status(of variant: ModelVariant, service: HubService) async -> HubVariantStatus {
@@ -81,6 +234,21 @@ public struct HubLocalStore: Sendable {
         return combine(repos)
     }
 
+    /// Per-batch scan cache so shared repos and companion repos aren't re-parsed or re-stat'd for every variant.
+    private struct ScanCache {
+        struct RepoRev: Hashable { var repo: String; var revision: String }
+        struct RepoCommit: Hashable { var repo: String; var commit: String }
+        struct FileKey: Hashable { var repo: String; var commit: String; var path: String }
+        struct RepoQuery: Hashable { var repo: String; var revision: String; var patterns: [String]? }
+
+        var commits: [RepoRev: String?] = [:]
+        var blobSizes: [String: Int64] = [:]
+        var treeFiles: [RepoCommit: [HubRepoFile]?] = [:]
+        var snapshotListing: [RepoCommit: [(path: String, size: Int64)]] = [:]
+        var fileStates: [FileKey: FileState] = [:]
+        var repoStatuses: [RepoQuery: HubRepoStatus] = [:]
+    }
+
     func combine(_ repos: [HubRepoStatus]) -> HubVariantStatus {
         let state: HubLocalState
         if repos.allSatisfy(\.isComplete) { state = .downloaded }
@@ -92,35 +260,85 @@ public struct HubLocalStore: Sendable {
     }
 
     public func repoStatus(_ repo: String, revision: String, patterns: [String]?) -> HubRepoStatus {
-        guard let commit = layout.localCommit(repo, revision: revision) else {
+        var cache = ScanCache()
+        return repoStatus(repo, revision: revision, patterns: patterns, cache: &cache)
+    }
+
+    private func repoStatus(_ repo: String, revision: String, patterns: [String]?, cache: inout ScanCache) -> HubRepoStatus {
+        let queryKey = ScanCache.RepoQuery(repo: repo, revision: revision, patterns: patterns)
+        if let hit = cache.repoStatuses[queryKey] { return hit }
+
+        let revKey = ScanCache.RepoRev(repo: repo, revision: revision)
+        let commit: String?
+        if let cached = cache.commits[revKey] {
+            commit = cached
+        } else {
+            let c = layout.localCommit(repo, revision: revision)
+            cache.commits[revKey] = c
+            commit = c
+        }
+        guard let commit else {
             // Never completed: only partial blobs can be here.
-            return HubRepoStatus(repo: repo, revision: revision, commit: nil, snapshotDirectory: nil, isVerified: false,
-                                 isComplete: false, requiredFiles: 0, presentFiles: 0, requiredBytes: nil,
-                                 presentBytes: blobBytes(repo), missingFiles: [])
+            let bytes = cache.blobSizes[repo] ?? {
+                let b = blobBytes(repo)
+                cache.blobSizes[repo] = b
+                return b
+            }()
+            let result = HubRepoStatus(repo: repo, revision: revision, commit: nil, snapshotDirectory: nil, isVerified: false,
+                                       isComplete: false, requiredFiles: 0, presentFiles: 0, requiredBytes: nil,
+                                       presentBytes: bytes, missingFiles: [])
+            cache.repoStatuses[queryKey] = result
+            return result
         }
         let snapshot = layout.snapshotDirectory(repo, commit: commit)
-        guard let all = trees.files(repo: repo, commit: commit) else {
-            let present = snapshotFiles(snapshot).filter { HubGlob.matches($0.path, allow: patterns) }
-            return HubRepoStatus(repo: repo, revision: revision, commit: commit, snapshotDirectory: snapshot, isVerified: false,
-                                 isComplete: false, requiredFiles: 0, presentFiles: present.count, requiredBytes: nil,
-                                 presentBytes: present.reduce(0) { $0 + $1.size }, missingFiles: [])
+        let commitKey = ScanCache.RepoCommit(repo: repo, commit: commit)
+        let all: [HubRepoFile]?
+        if let cached = cache.treeFiles[commitKey] {
+            all = cached
+        } else {
+            let loaded = trees.files(repo: repo, commit: commit)
+            cache.treeFiles[commitKey] = loaded
+            all = loaded
+        }
+        guard let all else {
+            let listed = cache.snapshotListing[commitKey] ?? {
+                let l = snapshotFiles(snapshot)
+                cache.snapshotListing[commitKey] = l
+                return l
+            }()
+            let present = listed.filter { HubGlob.matches($0.path, allow: patterns) }
+            let result = HubRepoStatus(repo: repo, revision: revision, commit: commit, snapshotDirectory: snapshot, isVerified: false,
+                                       isComplete: false, requiredFiles: 0, presentFiles: present.count, requiredBytes: nil,
+                                       presentBytes: present.reduce(0) { $0 + $1.size }, missingFiles: [])
+            cache.repoStatuses[queryKey] = result
+            return result
         }
         let required = all.filter { HubGlob.matches($0.path, allow: patterns) }
         var presentFiles = 0
         var presentBytes: Int64 = 0
         var missing: [String] = []
         for file in required {
-            switch fileState(repo, commit: commit, file: file) {
+            let fKey = ScanCache.FileKey(repo: repo, commit: commit, path: file.path)
+            let state: FileState
+            if let cached = cache.fileStates[fKey] {
+                state = cached
+            } else {
+                state = fileState(repo, commit: commit, file: file)
+                cache.fileStates[fKey] = state
+            }
+            switch state {
             case .linked: presentFiles += 1; presentBytes += file.size
             case .blobOnly: presentBytes += file.size; missing.append(file.path)
             case .partial(let n): presentBytes += n; missing.append(file.path)
             case .missing: missing.append(file.path)
             }
         }
-        return HubRepoStatus(repo: repo, revision: revision, commit: commit, snapshotDirectory: snapshot, isVerified: true,
-                             isComplete: missing.isEmpty, requiredFiles: required.count, presentFiles: presentFiles,
-                             requiredBytes: required.reduce(0) { $0 + $1.size }, presentBytes: presentBytes,
-                             missingFiles: Array(missing.prefix(20)))
+        let result = HubRepoStatus(repo: repo, revision: revision, commit: commit, snapshotDirectory: snapshot, isVerified: true,
+                                   isComplete: missing.isEmpty, requiredFiles: required.count, presentFiles: presentFiles,
+                                   requiredBytes: required.reduce(0) { $0 + $1.size }, presentBytes: presentBytes,
+                                   missingFiles: Array(missing.prefix(20)))
+        cache.repoStatuses[queryKey] = result
+        return result
     }
 
     enum FileState: Equatable { case linked, blobOnly, partial(Int64), missing }

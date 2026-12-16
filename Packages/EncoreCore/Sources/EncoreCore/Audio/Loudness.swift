@@ -77,64 +77,124 @@ public enum Loudness {
     public static func normalize(_ buffer: AudioBuffer, targetLUFS: Double,
                                  truePeakCeiling: Double = defaultTruePeakCeiling,
                                  maxLimiterLossLU: Double = 1) -> (AudioBuffer, NormalizationReport) {
-        let input = measure(buffer)
-        guard input.integrated.isFinite, input.truePeak.isFinite else {
-            return (buffer, NormalizationReport(inputLUFS: input.integrated, outputLUFS: input.integrated,
-                                                outputTruePeak: input.truePeak, gainDB: 0, limiterReductionDB: 0))
+        let lufsMeter = LoudnessMeter(sampleRate: buffer.sampleRate, measureTruePeak: false)
+        lufsMeter.process(buffer.samples)
+        let inputLUFS = lufsMeter.integrated
+        guard inputLUFS.isFinite, !buffer.samples.isEmpty else {
+            let peak = buffer.samples.isEmpty ? -.infinity : truePeak(buffer)
+            return (buffer, NormalizationReport(inputLUFS: inputLUFS, outputLUFS: inputLUFS,
+                                                outputTruePeak: peak, gainDB: 0, limiterReductionDB: 0))
         }
+
+        // Compute the true-peak envelope once on the input: FIR oversampling + abs + max is positively
+        // homogeneous, so envelope(gain * x) == gain * envelope(x). Reusing it avoids recomputing the
+        // oversampled filter bank on every limiter attempt.
+        let (baseEnv, baseEnvPeak, inputTruePeakAmp) = TruePeakMeter.envelopeWithPeak(buffer.samples, sampleRate: buffer.sampleRate)
+        let inputTruePeak = AudioMath.decibels(Double(inputTruePeakAmp))
+        guard inputTruePeak.isFinite else {
+            return (buffer, NormalizationReport(inputLUFS: inputLUFS, outputLUFS: inputLUFS,
+                                                outputTruePeak: inputTruePeak, gainDB: 0, limiterReductionDB: 0))
+        }
+
         // True-peak meters differ by a few hundredths of a dB (interpolation filters), so aim a little under.
         let safeCeiling = truePeakCeiling - 0.05
         let limiterCeiling = truePeakCeiling - 0.1
-        /// Gain then limit, always from the original input so passes don't compound.
-        func attempt(_ gain: Double) -> (audio: AudioBuffer, reduction: Double, lufs: Double) {
-            var out = AudioEdit.gain(buffer, decibels: gain)
-            let reduction = PeakLimiter.limit(&out.samples, sampleRate: out.sampleRate, ceilingDB: limiterCeiling)
-            return (out, reduction, reduction > 0 ? integratedLoudness(out) : input.integrated + gain)
-        }
-        func loss(_ gain: Double, _ r: (audio: AudioBuffer, reduction: Double, lufs: Double)) -> Double {
-            input.integrated + gain - r.lufs
-        }
 
-        var gainDB = targetLUFS - input.integrated
-        var result: (audio: AudioBuffer, reduction: Double, lufs: Double)
-        if input.truePeak + gainDB <= safeCeiling {
-            result = (AudioEdit.gain(buffer, decibels: gainDB), 0, input.integrated + gainDB)
+        var gainDB = targetLUFS - inputLUFS
+        var outSamples: [Float]
+        var reduction = 0.0
+        var outputLUFS = inputLUFS + gainDB
+
+        if inputTruePeak + gainDB <= safeCeiling {
+            outSamples = AudioEdit.gain(buffer, decibels: gainDB).samples
         } else {
-            result = attempt(gainDB)
-            if loss(gainDB, result) <= maxLimiterLossLU {
+            let n = buffer.samples.count
+            var workspace = PeakLimiter.Workspace(count: n, sampleRate: buffer.sampleRate)
+            // Reuse two output buffers across attempts so makeup/binary-search iterations never reallocate.
+            var trialBuf = [Float](unsafeUninitializedCapacity: n) { _, c in c = n }
+            var bestBuf = [Float](unsafeUninitializedCapacity: n) { _, c in c = n }
+
+            func evaluate(_ gain: Double, into dst: inout [Float]) -> (reduction: Double, lufs: Double) {
+                let scale = Float(AudioMath.amplitude(decibels: gain))
+                let red = PeakLimiter.limit(
+                    source: buffer.samples,
+                    scale: scale,
+                    baseEnvelope: baseEnv,
+                    baseEnvelopePeak: baseEnvPeak,
+                    sampleRate: buffer.sampleRate,
+                    ceilingDB: limiterCeiling,
+                    into: &dst,
+                    workspace: &workspace
+                )
+                let lufs: Double
+                if red > 0 {
+                    lufsMeter.reset()
+                    lufsMeter.process(dst)
+                    lufs = lufsMeter.integrated
+                } else {
+                    lufs = inputLUFS + gain
+                }
+                return (red, lufs)
+            }
+            func loss(_ gain: Double, _ lufs: Double) -> Double { inputLUFS + gain - lufs }
+
+            var best = evaluate(gainDB, into: &bestBuf)
+            if loss(gainDB, best.lufs) <= maxLimiterLossLU {
                 // Make up what the limiter took, while that stays within budget.
                 for _ in 0..<3 {
-                    let shortfall = targetLUFS - result.lufs
+                    let shortfall = targetLUFS - best.lufs
                     guard shortfall > 0.05 else { break }
-                    let next = attempt(gainDB + shortfall)
-                    guard loss(gainDB + shortfall, next) <= maxLimiterLossLU else { break }
-                    gainDB += shortfall
-                    result = next
+                    let nextGain = gainDB + shortfall
+                    let next = evaluate(nextGain, into: &trialBuf)
+                    guard loss(nextGain, next.lufs) <= maxLimiterLossLU else { break }
+                    gainDB = nextGain
+                    best = next
+                    swap(&bestBuf, &trialBuf)
                 }
             } else {
                 // Too costly: find the largest gain whose limiting stays within budget.
-                var lo = min(gainDB, safeCeiling - input.truePeak), hi = gainDB
-                var best = attempt(lo)
+                var lo = min(gainDB, safeCeiling - inputTruePeak), hi = gainDB
+                best = evaluate(lo, into: &bestBuf)
                 for _ in 0..<7 where hi - lo > 0.1 {
                     let mid = (lo + hi) / 2
-                    let r = attempt(mid)
-                    if loss(mid, r) <= maxLimiterLossLU { lo = mid; best = r } else { hi = mid }
+                    let r = evaluate(mid, into: &trialBuf)
+                    if loss(mid, r.lufs) <= maxLimiterLossLU {
+                        lo = mid
+                        best = r
+                        swap(&bestBuf, &trialBuf)
+                    } else {
+                        hi = mid
+                    }
                 }
                 gainDB = lo
-                result = best
             }
+            outSamples = bestBuf
+            reduction = best.reduction
+            outputLUFS = best.lufs
         }
-        var out = result.audio
-        // Hard guarantee: whatever the limiter left, the true peak ends up at or below the ceiling.
-        var peak = truePeak(out)
-        if peak > safeCeiling {
-            let trim = safeCeiling - peak
-            out = AudioEdit.gain(out, decibels: trim)
-            gainDB += trim
-            peak = truePeak(out)
+
+        var out = AudioBuffer(samples: outSamples, sampleRate: buffer.sampleRate)
+        let peak: Double
+        if reduction == 0 {
+            // Pure scalar gain shifts both integrated loudness and true peak by exactly gainDB.
+            peak = inputTruePeak + gainDB
+        } else {
+            // Hard guarantee: whatever the limiter left, the true peak ends up at or below the ceiling.
+            var measuredPeak = truePeak(out)
+            if measuredPeak > safeCeiling {
+                let trim = safeCeiling - measuredPeak
+                var factor = Float(AudioMath.amplitude(decibels: trim))
+                out.samples.withUnsafeMutableBufferPointer { buf in
+                    vDSP_vsmul(buf.baseAddress!, 1, &factor, buf.baseAddress!, 1, vDSP_Length(buf.count))
+                }
+                gainDB += trim
+                measuredPeak += trim
+                outputLUFS += trim
+            }
+            peak = measuredPeak
         }
-        let report = NormalizationReport(inputLUFS: input.integrated, outputLUFS: integratedLoudness(out),
-                                         outputTruePeak: peak, gainDB: gainDB, limiterReductionDB: result.reduction)
+        let report = NormalizationReport(inputLUFS: inputLUFS, outputLUFS: outputLUFS,
+                                         outputTruePeak: peak, gainDB: gainDB, limiterReductionDB: reduction)
         return (out, report)
     }
 }
@@ -146,12 +206,14 @@ public final class LoudnessMeter {
     public let sampleRate: Double
     private var delay = [Double](repeating: 0, count: 6)
     private let coefficients: [Double]
+    private let biquadSetup: vDSP_biquad_SetupD?
     private let subBlockLength: Int
     private var subBlockSum = 0.0
     private var subBlockCount = 0
     /// Mean square of each completed 100 ms sub-block after K-weighting.
     private var subBlocks: [Double] = []
     private var scratch: [Double] = []
+    private var filtered: [Double] = []
     private let truePeakMeter: TruePeakMeter?
     private var samplePeak: Float = 0
     private var frames = 0
@@ -159,8 +221,26 @@ public final class LoudnessMeter {
     public init(sampleRate: Double, measureTruePeak: Bool = true) {
         self.sampleRate = sampleRate
         coefficients = Self.kWeighting(sampleRate: sampleRate)
+        biquadSetup = coefficients.withUnsafeBufferPointer { c in
+            vDSP_biquad_CreateSetupD(c.baseAddress!, 2)
+        }
         subBlockLength = max(1, Int((sampleRate * 0.1).rounded()))
         truePeakMeter = measureTruePeak ? TruePeakMeter(sampleRate: sampleRate) : nil
+    }
+
+    deinit {
+        if let biquadSetup { vDSP_biquad_DestroySetupD(biquadSetup) }
+    }
+
+    /// Resets accumulated state so the meter (and its biquad setup and scratch buffers) can be reused.
+    func reset() {
+        for i in delay.indices { delay[i] = 0 }
+        subBlockSum = 0
+        subBlockCount = 0
+        subBlocks.removeAll(keepingCapacity: true)
+        samplePeak = 0
+        frames = 0
+        truePeakMeter?.reset()
     }
 
     public func process(_ samples: [Float]) {
@@ -178,31 +258,33 @@ public final class LoudnessMeter {
         truePeakMeter?.process(samples)
 
         if scratch.count < n { scratch = [Double](repeating: 0, count: n) }
-        var filtered = [Double](repeating: 0, count: n)
+        if filtered.count < n { filtered = [Double](repeating: 0, count: n) }
         scratch.withUnsafeMutableBufferPointer { s in
-            vDSP_vspdp(samples.baseAddress!, 1, s.baseAddress!, 1, vDSP_Length(n))
-            // Two biquads in series: high-shelf "head" filter, then the RLB high-pass.
-            coefficients.withUnsafeBufferPointer { c in
-                if let setup = vDSP_biquad_CreateSetupD(c.baseAddress!, 2) {
-                    vDSP_biquadD(setup, &delay, s.baseAddress!, 1, &filtered, 1, vDSP_Length(n))
-                    vDSP_biquad_DestroySetupD(setup)
+            filtered.withUnsafeMutableBufferPointer { f in
+                vDSP_vspdp(samples.baseAddress!, 1, s.baseAddress!, 1, vDSP_Length(n))
+                // Two biquads in series: high-shelf "head" filter, then the RLB high-pass.
+                if let biquadSetup {
+                    vDSP_biquadD(biquadSetup, &delay, s.baseAddress!, 1, f.baseAddress!, 1, vDSP_Length(n))
                 }
-            }
-        }
-        // Accumulate squares into 100 ms sub-blocks.
-        var i = 0
-        filtered.withUnsafeBufferPointer { f in
-            while i < n {
-                let take = min(subBlockLength - subBlockCount, n - i)
-                var sum = 0.0
-                vDSP_svesqD(f.baseAddress! + i, 1, &sum, vDSP_Length(take))
-                subBlockSum += sum
-                subBlockCount += take
-                i += take
-                if subBlockCount == subBlockLength {
-                    subBlocks.append(subBlockSum / Double(subBlockLength))
-                    subBlockSum = 0
-                    subBlockCount = 0
+                // Accumulate squares into 100 ms sub-blocks.
+                let neededSubBlocks = (subBlockCount + n) / subBlockLength
+                if subBlocks.capacity < subBlocks.count + neededSubBlocks {
+                    subBlocks.reserveCapacity(subBlocks.count + neededSubBlocks)
+                }
+                var i = 0
+                let invSubBlock = 1.0 / Double(subBlockLength)
+                while i < n {
+                    let take = min(subBlockLength - subBlockCount, n - i)
+                    var sum = 0.0
+                    vDSP_svesqD(f.baseAddress! + i, 1, &sum, vDSP_Length(take))
+                    subBlockSum += sum
+                    subBlockCount += take
+                    i += take
+                    if subBlockCount == subBlockLength {
+                        subBlocks.append(subBlockSum * invSubBlock)
+                        subBlockSum = 0
+                        subBlockCount = 0
+                    }
                 }
             }
         }
@@ -300,59 +382,197 @@ public final class TruePeakMeter {
     public private(set) var peak: Float = 0
     /// phases[k][j]: coefficient for output phase k applied to input x[n - j].
     let phases: [[Float]]
+    /// Pre-reversed phase coefficients so `vDSP_conv` can stride forward (+1).
+    private let reversedPhases: [[Float]]
     let taps: Int
     private var history: [Float]
+    private var ext: [Float] = []
+    private var out: [Float] = []
+
+    /// Precomputed 32-tap polyphase filter banks for every oversampling factor (2…8).
+    private static let cachedBanks: [Int: (phases: [[Float]], reversed: [[Float]])] = {
+        var banks: [Int: ([[Float]], [[Float]])] = [:]
+        for f in 1...8 {
+            let p = design(factor: f, tapsPerPhase: 32)
+            banks[f] = (p, p.map { Array($0.reversed()) })
+        }
+        return banks
+    }()
 
     public init(sampleRate: Double) {
         factor = sampleRate >= 192_000 ? 1 : Int((192_000 / sampleRate).rounded(.up)).clamped(to: 2...8)
         taps = 32
-        phases = Self.design(factor: factor, tapsPerPhase: taps)
+        if let bank = Self.cachedBanks[factor] {
+            phases = bank.phases
+            reversedPhases = bank.reversed
+        } else {
+            phases = Self.design(factor: factor, tapsPerPhase: taps)
+            reversedPhases = phases.map { Array($0.reversed()) }
+        }
         history = [Float](repeating: 0, count: taps - 1)
+    }
+
+    func reset() {
+        peak = 0
+        for i in history.indices { history[i] = 0 }
     }
 
     public func process(_ samples: [Float]) { samples.withUnsafeBufferPointer { process($0) } }
 
+    /// Cache-friendly tile size (4,096 samples = 16 KB) so `ext`, `out`, and `env` stay hot in L1 cache across all phases.
+    private static let tileSize = 4_096
+
     public func process(_ samples: UnsafeBufferPointer<Float>) {
-        guard samples.count > 0 else { return }
+        let count = samples.count
+        guard count > 0, let src = samples.baseAddress else { return }
         var p: Float = 0
-        vDSP_maxmgv(samples.baseAddress!, 1, &p, vDSP_Length(samples.count))
+        vDSP_maxmgv(src, 1, &p, vDSP_Length(count))
         peak = max(peak, p)
         guard factor > 1 else { return }
-        let ext = history + Array(samples)
-        var out = [Float](repeating: 0, count: samples.count)
-        for phase in phases {
-            phase.withUnsafeBufferPointer { h in
-                vDSP_conv(ext, 1, h.baseAddress! + (taps - 1), -1, &out, 1, vDSP_Length(samples.count), vDSP_Length(taps))
+
+        let histLen = taps - 1
+        let tile = min(count, Self.tileSize)
+        if ext.count < histLen + tile { ext = [Float](repeating: 0, count: histLen + tile) }
+        if out.count < tile { out = [Float](repeating: 0, count: tile) }
+
+        let vTaps = vDSP_Length(taps)
+        ext.withUnsafeMutableBufferPointer { extBuf in
+            let extBase = extBuf.baseAddress!
+            out.withUnsafeMutableBufferPointer { outBuf in
+                let outBase = outBuf.baseAddress!
+                var offset = 0
+                while offset < count {
+                    let take = min(Self.tileSize, count - offset)
+                    if offset == 0 {
+                        history.withUnsafeBufferPointer { histBuf in
+                            extBase.update(from: histBuf.baseAddress!, count: histLen)
+                        }
+                    } else {
+                        extBase.update(from: src + (offset - histLen), count: histLen)
+                    }
+                    (extBase + histLen).update(from: src + offset, count: take)
+
+                    let vTake = vDSP_Length(take)
+                    for rev in reversedPhases {
+                        rev.withUnsafeBufferPointer { h in
+                            vDSP_conv(extBase, 1, h.baseAddress!, 1, outBase, 1, vTake, vTaps)
+                        }
+                        vDSP_maxmgv(outBase, 1, &p, vTake)
+                        peak = max(peak, p)
+                    }
+                    offset += take
+                }
+                // Update history from the last `histLen` samples of `ext` (handles `count < histLen` too).
+                let lastTake = count - ((count - 1) / Self.tileSize) * Self.tileSize
+                history.withUnsafeMutableBufferPointer { histBuf in
+                    histBuf.baseAddress!.update(from: extBase + lastTake, count: histLen)
+                }
             }
-            vDSP_maxmgv(out, 1, &p, vDSP_Length(out.count))
-            peak = max(peak, p)
         }
-        history = Array(ext.suffix(taps - 1))
     }
 
     /// Per-sample true-peak magnitude (max over the oversampled points near each sample), for limiting.
     static func envelope(_ samples: [Float], sampleRate: Double) -> [Float] {
-        var env = samples.map { abs($0) }
+        envelopeWithPeak(samples, sampleRate: sampleRate).envelope
+    }
+
+    /// Computes the per-sample true-peak envelope, its maximum, and the overall true-peak amplitude in one pass.
+    /// Processes in L1-cache-sized tiles so multi-phase FIR convolution avoids repeatedly streaming large arrays from RAM.
+    static func envelopeWithPeak(_ samples: [Float], sampleRate: Double) -> (envelope: [Float], envelopePeak: Float, truePeak: Float) {
+        let count = samples.count
+        guard count > 0 else { return ([], 0, 0) }
+        var env = [Float](unsafeUninitializedCapacity: count) { dst, initializedCount in
+            samples.withUnsafeBufferPointer { src in
+                vDSP_vabs(src.baseAddress!, 1, dst.baseAddress!, 1, vDSP_Length(count))
+            }
+            initializedCount = count
+        }
+        var samplePeak: Float = 0
+        vDSP_maxv(env, 1, &samplePeak, vDSP_Length(count))
         let meter = TruePeakMeter(sampleRate: sampleRate)
-        guard meter.factor > 1, !samples.isEmpty else { return env }
+        guard meter.factor > 1 else { return (env, samplePeak, samplePeak) }
+
         let taps = meter.taps
+        let histLen = taps - 1
         // Pad so the filter's group delay (≈ taps/2 input samples) can be re-aligned.
         let delay = taps / 2
-        let ext = [Float](repeating: 0, count: taps - 1) + samples + [Float](repeating: 0, count: delay)
-        let n = samples.count + delay
-        var out = [Float](repeating: 0, count: n)
-        for phase in meter.phases {
-            phase.withUnsafeBufferPointer { h in
-                vDSP_conv(ext, 1, h.baseAddress! + (taps - 1), -1, &out, 1, vDSP_Length(n), vDSP_Length(taps))
-            }
-            vDSP_vabs(out, 1, &out, 1, vDSP_Length(n))
-            for i in 0..<samples.count {
-                // Output index i + delay corresponds (within half a sample) to input index i; cover both neighbors.
-                let a = out[i + delay], b = out[max(0, i + delay - 1)]
-                env[i] = max(env[i], max(a, b))
+        let tile = Self.tileSize
+        // Each tile produces `take` envelope samples at indices `offset ..< offset + take`,
+        // which need convolution outputs at `offset + delay - 1 ..< offset + take + delay`
+        // (i.e. `take + 1` outputs starting at `outStart = offset + delay - 1`), plus for `offset == 0`
+        // we also inspect `0 ..< delay - 1` so `rawTruePeak` matches `TruePeakMeter.process`.
+        var extTile = [Float](repeating: 0, count: histLen + tile + delay + 1)
+        var outTile = [Float](repeating: 0, count: tile + delay + 1)
+        var rawTruePeak = samplePeak
+        var envPeak = samplePeak
+        let vTaps = vDSP_Length(taps)
+
+        samples.withUnsafeBufferPointer { srcBuf in
+            let srcBase = srcBuf.baseAddress!
+            env.withUnsafeMutableBufferPointer { envBuf in
+                let envBase = envBuf.baseAddress!
+                extTile.withUnsafeMutableBufferPointer { extBuf in
+                    let extBase = extBuf.baseAddress!
+                    outTile.withUnsafeMutableBufferPointer { outBuf in
+                        let outBase = outBuf.baseAddress!
+                        var offset = 0
+                        while offset < count {
+                            let take = min(tile, count - offset)
+                            // Convolution outputs needed:
+                            // - First tile: `0 ..< take + delay` (length `outLen = take + delay`)
+                            //   so we get both rawTruePeak[0..<take] and env[0..<take] (via delay-1 and delay).
+                            // - Subsequent tiles: `offset + delay - 1 ..< offset + take + delay` (length `take + 1`).
+                            let outStart = offset == 0 ? 0 : (offset + delay - 1)
+                            let outLen = offset == 0 ? (take + delay) : (take + 1)
+                            let extStart = outStart - histLen
+                            let extLen = histLen + outLen
+
+                            // Populate `extTile[0..<extLen]` with zeros outside `0..<count` and `samples` inside.
+                            let leadZeros = max(0, -extStart)
+                            if leadZeros > 0 {
+                                extBase.update(repeating: 0, count: min(leadZeros, extLen))
+                            }
+                            let srcStart = max(0, extStart)
+                            let srcEnd = min(count, extStart + extLen)
+                            let copyCount = max(0, srcEnd - srcStart)
+                            if copyCount > 0 {
+                                (extBase + (srcStart - extStart)).update(from: srcBase + srcStart, count: copyCount)
+                            }
+                            let filled = leadZeros + copyCount
+                            if filled < extLen {
+                                (extBase + filled).update(repeating: 0, count: extLen - filled)
+                            }
+
+                            let vOutLen = vDSP_Length(outLen)
+                            let vTake = vDSP_Length(take)
+                            let alignOff = offset == 0 ? delay : 1 // index in outTile corresponding to `offset + delay`
+                            let envSlice = envBase + offset
+                            // Also track raw truePeak over outputs with global index < count.
+                            let rawLen = max(0, min(outLen, count - outStart))
+
+                            for rev in meter.reversedPhases {
+                                rev.withUnsafeBufferPointer { h in
+                                    vDSP_conv(extBase, 1, h.baseAddress!, 1, outBase, 1, vOutLen, vTaps)
+                                }
+                                vDSP_vabs(outBase, 1, outBase, 1, vOutLen)
+                                if rawLen > 0 {
+                                    var p: Float = 0
+                                    vDSP_maxv(outBase, 1, &p, vDSP_Length(rawLen))
+                                    if p > rawTruePeak { rawTruePeak = p }
+                                }
+                                vDSP_vmax(envSlice, 1, outBase + alignOff, 1, envSlice, 1, vTake)
+                                vDSP_vmax(envSlice, 1, outBase + (alignOff - 1), 1, envSlice, 1, vTake)
+                            }
+                            var tileMax: Float = 0
+                            vDSP_maxv(envSlice, 1, &tileMax, vTake)
+                            if tileMax > envPeak { envPeak = tileMax }
+                            offset += take
+                        }
+                    }
+                }
             }
         }
-        return env
+        return (env, envPeak, max(rawTruePeak, envPeak))
     }
 
     static func design(factor: Int, tapsPerPhase: Int) -> [[Float]] {
@@ -389,51 +609,164 @@ public final class TruePeakMeter {
 // MARK: - Limiter
 
 enum PeakLimiter {
+    /// Reusable scratch buffers for running the limiter across multiple gain attempts without reallocating.
+    struct Workspace {
+        var forwardMin: [Float]
+        var gain: [Float]
+        var dequeIdx: [Int]
+        var dequeVal: [Float]
+        var window: [Float]
+        let lookahead: Int
+        let dequeMask: Int
+
+        init(count: Int, sampleRate: Double) {
+            let look = max(1, Int(0.005 * sampleRate))
+            lookahead = look
+            var cap = 4
+            while cap < look + 2 { cap <<= 1 }
+            dequeMask = cap - 1
+            forwardMin = [Float](repeating: 1, count: count)
+            gain = [Float](repeating: 1, count: count)
+            dequeIdx = [Int](repeating: 0, count: cap)
+            dequeVal = [Float](repeating: 1, count: cap)
+            window = [Float](repeating: 1, count: look + 1)
+        }
+    }
+
     /// Look-ahead true-peak limiter (5 ms attack, 80 ms release). Returns the largest reduction applied, dB.
     @discardableResult
     static func limit(_ samples: inout [Float], sampleRate: Double, ceilingDB: Double) -> Double {
+        let (env, maxEnv, _) = TruePeakMeter.envelopeWithPeak(samples, sampleRate: sampleRate)
         let ceiling = Float(AudioMath.amplitude(decibels: ceilingDB))
-        let env = TruePeakMeter.envelope(samples, sampleRate: sampleRate)
-        guard let maxEnv = env.max(), maxEnv > ceiling else { return 0 }
-        let n = samples.count
-        let lookahead = max(1, Int(0.005 * sampleRate))
-        // Required gain per sample.
-        var required = [Float](repeating: 1, count: n)
-        for i in 0..<n where env[i] > ceiling { required[i] = ceiling / env[i] }
-        // m[j] = min(required[j ... j+L]) — forward-looking minimum (monotonic deque).
-        var forwardMin = [Float](repeating: 1, count: n)
-        var deque = [Int](); deque.reserveCapacity(lookahead + 2)
-        var head = 0
-        for j in stride(from: n - 1, through: 0, by: -1) {
-            // Window [j, j+L]; add j, drop indices > j+L.
-            while deque.count > head, required[deque[deque.count - 1]] >= required[j] { deque.removeLast() }
-            deque.append(j)
-            if head > deque.count - 1 { head = deque.count - 1 }
-            while deque[head] > j + lookahead { head += 1 }
-            forwardMin[j] = required[deque[head]]
-            if head > 4096 { deque.removeFirst(head); head = 0 }
+        guard maxEnv > ceiling else { return 0 }
+        var workspace = Workspace(count: samples.count, sampleRate: sampleRate)
+        var out = [Float](unsafeUninitializedCapacity: samples.count) { _, initializedCount in
+            initializedCount = samples.count
         }
-        // Release: recover exponentially, never above the forward minimum.
+        let reduction = limit(source: samples, scale: 1, baseEnvelope: env, baseEnvelopePeak: maxEnv,
+                              sampleRate: sampleRate, ceilingDB: ceilingDB, into: &out, workspace: &workspace)
+        samples = out
+        return reduction
+    }
+
+    /// Applies `scale` and look-ahead true-peak limiting from a precomputed input `baseEnvelope`, writing directly
+    /// into `output` (same length as `source`). Returns the largest gain reduction applied, dB.
+    @discardableResult
+    static func limit(source: [Float], scale: Float, baseEnvelope: [Float], baseEnvelopePeak: Float,
+                      sampleRate: Double, ceilingDB: Double, into output: inout [Float],
+                      workspace: inout Workspace) -> Double {
+        let n = source.count
+        let ceiling = Float(AudioMath.amplitude(decibels: ceilingDB))
+        guard n > 0 else { return 0 }
+        let effectiveCeiling = scale > 0 ? ceiling / scale : Float.infinity
+        guard baseEnvelopePeak > effectiveCeiling else {
+            var s = scale
+            source.withUnsafeBufferPointer { src in
+                output.withUnsafeMutableBufferPointer { dst in
+                    vDSP_vsmul(src.baseAddress!, 1, &s, dst.baseAddress!, 1, vDSP_Length(n))
+                }
+            }
+            return 0
+        }
+
+        let lookahead = workspace.lookahead
+        let dequeMask = workspace.dequeMask
+        let winLen = lookahead + 1
+        let invWinLen = 1.0 / Double(winLen)
         let release = Float(1 - exp(-1 / (0.08 * sampleRate)))
-        var g: Float = 1
-        for j in 0..<n {
-            g = min(forwardMin[j], g + (1 - g) * release)
-            forwardMin[j] = g
-        }
-        // Smooth the attack with a box filter over the look-ahead window: G[n] = mean(m[n-L ... n]) ≤ required[n].
-        var gain = [Float](repeating: 1, count: n)
-        var sum: Double = Double(lookahead + 1) // entries before the start count as 1
-        var window = [Float](repeating: 1, count: lookahead + 1)
-        var w = 0
         var minGain: Float = 1
-        for i in 0..<n {
-            sum += Double(forwardMin[i]) - Double(window[w])
-            window[w] = forwardMin[i]
-            w = (w + 1) % (lookahead + 1)
-            gain[i] = Float(sum / Double(lookahead + 1))
-            minGain = min(minGain, gain[i])
+
+        baseEnvelope.withUnsafeBufferPointer { envBuf in
+            workspace.forwardMin.withUnsafeMutableBufferPointer { fwdBuf in
+                workspace.gain.withUnsafeMutableBufferPointer { gainBuf in
+                    workspace.dequeIdx.withUnsafeMutableBufferPointer { dqIdxBuf in
+                        workspace.dequeVal.withUnsafeMutableBufferPointer { dqValBuf in
+                            workspace.window.withUnsafeMutableBufferPointer { winBuf in
+                                let env = envBuf.baseAddress!
+                                let fwd = fwdBuf.baseAddress!
+                                let gain = gainBuf.baseAddress!
+                                let dqIdx = dqIdxBuf.baseAddress!
+                                let dqVal = dqValBuf.baseAddress!
+                                let win = winBuf.baseAddress!
+
+                                // Fused required-gain + forward-looking minimum `m[j] = min(required[j ... j+L])`.
+                                // Since every required gain is <= 1, samples with `env[j] <= effectiveCeiling`
+                                // (required == 1) never need to enter the deque at all.
+                                var head = 0
+                                var tail = 0
+                                var j = n - 1
+                                while j >= 0 {
+                                    let e = env[j]
+                                    if e > effectiveCeiling {
+                                        let rj = effectiveCeiling / e
+                                        while head != tail, dqVal[(tail - 1) & dequeMask] >= rj {
+                                            tail = (tail - 1) & dequeMask
+                                        }
+                                        dqIdx[tail] = j
+                                        dqVal[tail] = rj
+                                        tail = (tail + 1) & dequeMask
+                                        let limitIdx = j + lookahead
+                                        while head != tail, dqIdx[head] > limitIdx {
+                                            head = (head + 1) & dequeMask
+                                        }
+                                        fwd[j] = dqVal[head]
+                                    } else if head == tail {
+                                        fwd[j] = 1
+                                    } else {
+                                        let limitIdx = j + lookahead
+                                        while head != tail, dqIdx[head] > limitIdx {
+                                            head = (head + 1) & dequeMask
+                                        }
+                                        fwd[j] = head == tail ? 1 : dqVal[head]
+                                    }
+                                    j -= 1
+                                }
+
+                                // Fused exponential release + attack box filter.
+                                for i in 0..<winLen { win[i] = 1 }
+                                var g: Float = 1
+                                var sum = Double(winLen)
+                                var w = 0
+                                var mg: Float = 1
+                                var nonUnitInWindow = 0
+                                for i in 0..<n {
+                                    let target = fwd[i]
+                                    if g == 1 && target == 1 {
+                                        if nonUnitInWindow == 0 {
+                                            gain[i] = scale
+                                            continue
+                                        }
+                                    } else {
+                                        let recovered = g + (1 - g) * release
+                                        g = target < recovered ? target : recovered
+                                        if g > 0.999_999 && target == 1 { g = 1 }
+                                    }
+                                    let old = win[w]
+                                    if old != 1 { nonUnitInWindow -= 1 }
+                                    if g != 1 { nonUnitInWindow += 1 }
+                                    sum += Double(g) - Double(old)
+                                    win[w] = g
+                                    w += 1
+                                    if w == winLen { w = 0 }
+                                    let gi = nonUnitInWindow == 0 ? Float(1) : Float(sum * invWinLen)
+                                    gain[i] = gi * scale
+                                    if gi < mg { mg = gi }
+                                }
+                                minGain = mg
+                            }
+                        }
+                    }
+                }
+            }
         }
-        vDSP_vmul(samples, 1, gain, 1, &samples, 1, vDSP_Length(n))
+
+        source.withUnsafeBufferPointer { src in
+            workspace.gain.withUnsafeBufferPointer { g in
+                output.withUnsafeMutableBufferPointer { dst in
+                    vDSP_vmul(src.baseAddress!, 1, g.baseAddress!, 1, dst.baseAddress!, 1, vDSP_Length(n))
+                }
+            }
+        }
         return -AudioMath.decibels(Double(minGain))
     }
 }

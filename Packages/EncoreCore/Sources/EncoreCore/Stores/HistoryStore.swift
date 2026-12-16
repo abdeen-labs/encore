@@ -224,8 +224,9 @@ public final class HistoryDatabase: Sendable {
         guard !deleted.isEmpty else { return }
         var files = paths.filter { ownsAudio($0) }.map { URL(fileURLWithPath: $0) }
         let names = Set(files.map(\.lastPathComponent))
+        let lowerIDs = Set(deleted.map { $0.lowercased() })
         for file in (try? FileManager.default.contentsOfDirectory(at: audioDirectory, includingPropertiesForKeys: nil)) ?? []
-        where !names.contains(file.lastPathComponent) && Self.isSidecar(file.lastPathComponent, ofAny: deleted) {
+        where !names.contains(file.lastPathComponent) && Self.isSidecar(file.lastPathComponent, ofAnyLowercased: lowerIDs) {
             files.append(file)
         }
         for file in files { try? trash.discard(file) }
@@ -233,11 +234,17 @@ public final class HistoryDatabase: Sendable {
 
     /// `<id>…` or `.<id>…` (a hidden partial write), ignoring case.
     static func isSidecar(_ name: String, ofAny ids: [String]) -> Bool {
+        isSidecar(name, ofAnyLowercased: Set(ids.map { $0.lowercased() }))
+    }
+
+    /// O(1) prefix lookup when ids are standard 36-character UUID strings, falling back to prefix scan for custom ids.
+    static func isSidecar(_ name: String, ofAnyLowercased lowerIDs: Set<String>) -> Bool {
+        guard !lowerIDs.isEmpty else { return false }
         let lower = name.lowercased()
-        return ids.contains { id in
-            let id = id.lowercased()
-            return lower.hasPrefix(id) || lower.hasPrefix("." + id)
-        }
+        let body = lower.hasPrefix(".") ? lower.dropFirst() : lower[...]
+        if body.count >= 36, lowerIDs.contains(String(body.prefix(36))) { return true }
+        // Fallback for any non-36-char IDs (e.g. unit tests with custom strings).
+        return lowerIDs.contains { $0.count != 36 && body.hasPrefix($0) }
     }
 
     public func delete(_ id: UUID) async throws { try await delete([id]) }
@@ -431,6 +438,8 @@ public final class HistoryStore {
 
     public var query = HistoryQuery() { didSet { if query != oldValue { limit = pageSize; restart() } } }
     public private(set) var items: [HistoryItem] = []
+    /// Monotonically increases each time `items` is updated from the database (for cheap derived caches).
+    public private(set) var itemsRevision: Int = 0
     public private(set) var totalCount = 0
     /// True until the first results for the current query arrive.
     public private(set) var isLoading = true
@@ -465,6 +474,7 @@ public final class HistoryStore {
                 for try await page in observation {
                     guard let self else { return }
                     self.items = page.items
+                    self.itemsRevision &+= 1
                     self.totalCount = page.total
                     self.isLoading = false
                     self.lastError = nil

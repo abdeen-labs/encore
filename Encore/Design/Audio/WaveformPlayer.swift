@@ -33,9 +33,11 @@ struct WaveformPlayer: View {
     private let source: AudioSource
     private let title: String
     private let subtitle: String?
+    private let knownDuration: TimeInterval
     var style: Style = .regular
     var cues: [TrackCue] = []
     var activeCue: Int?
+    var activeCueTint: Color?
     var onCueTap: ((TrackCue) -> Void)?
     /// Extra controls in the header, before the export menu (e.g. a take's star and menu). Set with `.accessory { }`.
     var accessory: AnyView?
@@ -43,31 +45,31 @@ struct WaveformPlayer: View {
     @State private var owned: PlaybackTrack?
     @State private var scrubTime: TimeInterval?
 
-    init(url: URL, title: String, subtitle: String? = nil, style: Style = .regular) {
-        self.init(source: .file(url), title: title, subtitle: subtitle, style: style)
+    init(url: URL, title: String, subtitle: String? = nil, style: Style = .regular, duration: TimeInterval = 0) {
+        self.init(source: .file(url), title: title, subtitle: subtitle, style: style, knownDuration: duration)
     }
 
     init(buffer: AudioBuffer, title: String, subtitle: String? = nil, style: Style = .regular) {
-        self.init(source: .buffer(buffer), title: title, subtitle: subtitle, style: style)
+        self.init(source: .buffer(buffer), title: title, subtitle: subtitle, style: style, knownDuration: buffer.duration)
     }
 
     /// Static rendering from peaks, for previews and the gallery (no playback or export).
     init(previewPeaks: WaveformPeaks, title: String, subtitle: String? = nil, style: Style = .regular, time: TimeInterval = 0) {
-        self.init(source: .preview(previewPeaks), title: title, subtitle: subtitle, style: style, previewTime: time)
+        self.init(source: .preview(previewPeaks), title: title, subtitle: subtitle, style: style, previewTime: time, knownDuration: previewPeaks.duration)
     }
 
     /// A track the caller keeps, to seek it or follow its playhead; `cues` are marked under the waveform.
     init(track: PlaybackTrack, style: Style = .regular, cues: [TrackCue] = [], activeCue: Int? = nil,
-         onCueTap: ((TrackCue) -> Void)? = nil) {
+         activeCueTint: Color? = nil, onCueTap: ((TrackCue) -> Void)? = nil) {
         external = track
-        source = track.source; title = track.title; subtitle = track.subtitle
-        self.style = style; self.cues = cues; self.activeCue = activeCue; self.onCueTap = onCueTap
+        source = track.source; title = track.title; subtitle = track.subtitle; knownDuration = track.duration
+        self.style = style; self.cues = cues; self.activeCue = activeCue; self.activeCueTint = activeCueTint; self.onCueTap = onCueTap
     }
 
-    private init(source: AudioSource, title: String, subtitle: String?, style: Style, previewTime: TimeInterval = 0) {
+    private init(source: AudioSource, title: String, subtitle: String?, style: Style, previewTime: TimeInterval = 0, knownDuration: TimeInterval = 0) {
         external = nil
-        self.source = source; self.title = title; self.subtitle = subtitle; self.style = style
-        _owned = State(initialValue: PlaybackTrack(source: source, title: title, subtitle: subtitle, previewTime: previewTime))
+        self.source = source; self.title = title; self.subtitle = subtitle; self.style = style; self.knownDuration = knownDuration
+        _owned = State(initialValue: PlaybackTrack(source: source, title: title, subtitle: subtitle, previewTime: previewTime, knownDuration: knownDuration))
     }
 
     // MARK: State
@@ -75,7 +77,7 @@ struct WaveformPlayer: View {
     /// The track on show: the caller's, or this card's own (replaced when the card is pointed at other audio).
     private var track: PlaybackTrack {
         if let external { return external }
-        return owned ?? PlaybackTrack(source: source, title: title, subtitle: subtitle)
+        return owned ?? PlaybackTrack(source: source, title: title, subtitle: subtitle, knownDuration: knownDuration)
     }
     private var isPreview: Bool { if case .preview = source { true } else { false } }
 
@@ -90,9 +92,14 @@ struct WaveformPlayer: View {
         }
         .task(id: PlaybackTrack.key(for: source)) {
             if external == nil, owned?.sourceKey != PlaybackTrack.key(for: source) {
-                owned = PlaybackTrack(source: source, title: title, subtitle: subtitle)
+                owned = PlaybackTrack(source: source, title: title, subtitle: subtitle, knownDuration: knownDuration)
             }
-            await self.track.loadPeaks()
+            if style == .minimal {
+                // Minimal rows show only play + duration — never decode the whole file for waveform peaks.
+                await self.track.probeDuration()
+            } else {
+                await self.track.loadPeaks()
+            }
         }
         .onChange(of: title) { _, t in if external == nil { owned?.title = t } }
         .onChange(of: subtitle) { _, s in if external == nil { owned?.subtitle = s } }
@@ -119,7 +126,7 @@ struct WaveformPlayer: View {
             }
             TrackWaveform(track: track, height: 54, scrubTime: $scrubTime)
             if !cues.isEmpty {
-                CueLane(cues: cues, duration: track.duration, active: activeCue, onTap: onCueTap)
+                CueLane(cues: cues, duration: track.duration, active: activeCue, activeTint: activeCueTint, onTap: onCueTap)
                     .padding(.top, -Theme.Space.s)
             }
             HStack {

@@ -68,7 +68,7 @@ final class HistoryModel {
 
     // MARK: Query
 
-    var search = "" { didSet { if search != oldValue { applyQuery() } } }
+    var search = "" { didSet { if search != oldValue { scheduleSearchQuery() } } }
     var kind: KindFilter = .all { didSet { if kind != oldValue { applyQuery() } } }
     var favoritesOnly = false { didSet { if favoritesOnly != oldValue { applyQuery() } } }
     var modelID: String? { didSet { if modelID != oldValue { applyQuery() } } }
@@ -92,6 +92,14 @@ final class HistoryModel {
     @ObservationIgnored private var anchorID: UUID?
 
     @ObservationIgnored private var facetsTask: Task<Void, Never>?
+    @ObservationIgnored private var searchDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private var daysCache: (revision: Int, dayStamp: Date, days: [DayGroup])?
+
+    struct DayGroup: Identifiable {
+        var title: String
+        var items: [HistoryItem]
+        var id: String { title }
+    }
 
     init(service: EncoreService, store: HistoryStore? = nil, router: Router? = nil, studio: @escaping () -> StudioModel) {
         self.service = service
@@ -108,7 +116,7 @@ final class HistoryModel {
         openTranscription = { [unowned deps] in deps.openInTranscribe($0) }
     }
 
-    isolated deinit { facetsTask?.cancel() }
+    isolated deinit { facetsTask?.cancel(); searchDebounceTask?.cancel() }
 
     // MARK: Derived
 
@@ -116,6 +124,44 @@ final class HistoryModel {
     var totalCount: Int { store.totalCount }
     var isLoading: Bool { store.isLoading }
     var hasMore: Bool { store.hasMore }
+
+    /// Items grouped by day, cached per `store.itemsRevision` and calendar day so selection/focus/hover updates don't re-run date formatting.
+    var groupedDays: [DayGroup] {
+        let cal = Calendar.current
+        let today = cal.startOfDay(for: Date())
+        let rev = store.itemsRevision
+        if let cache = daysCache, cache.revision == rev, cache.dayStamp == today {
+            return cache.days
+        }
+        let days = Self.groupByDay(store.items, now: today, calendar: cal)
+        daysCache = (rev, today, days)
+        return days
+    }
+
+    static func groupByDay(_ items: [HistoryItem], now: Date = Date(), calendar: Calendar = .current) -> [DayGroup] {
+        let startOfToday = calendar.startOfDay(for: now)
+        let yesterday = calendar.date(byAdding: .day, value: -1, to: startOfToday)
+        let currentYear = calendar.component(.year, from: now)
+        var out: [DayGroup] = []
+        for item in items {
+            let title = dayTitle(item.createdAt, startOfToday: startOfToday, yesterday: yesterday, currentYear: currentYear, calendar: calendar)
+            if out.last?.title == title {
+                out[out.count - 1].items.append(item)
+            } else {
+                out.append(DayGroup(title: title, items: [item]))
+            }
+        }
+        return out
+    }
+
+    private static func dayTitle(_ date: Date, startOfToday: Date, yesterday: Date?, currentYear: Int, calendar: Calendar) -> String {
+        if calendar.isDate(date, inSameDayAs: startOfToday) { return "Today" }
+        if let yesterday, calendar.isDate(date, inSameDayAs: yesterday) { return "Yesterday" }
+        let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: date), to: startOfToday).day ?? 99
+        if days >= 0 && days < 7 { return date.formatted(.dateTime.weekday(.wide)) }
+        if calendar.component(.year, from: date) == currentYear { return date.formatted(.dateTime.weekday(.abbreviated).day().month(.wide)) }
+        return date.formatted(.dateTime.day().month(.wide).year())
+    }
 
     var focused: HistoryItem? { focusedID.flatMap { id in items.first { $0.id == id } } }
 
@@ -159,7 +205,23 @@ final class HistoryModel {
 
     func loadMore() { store.loadMore() }
 
+    private func scheduleSearchQuery() {
+        searchDebounceTask?.cancel()
+        if search.trimmingCharacters(in: .whitespaces).isEmpty {
+            searchDebounceTask = nil
+            applyQuery()
+            return
+        }
+        searchDebounceTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(70))
+            guard !Task.isCancelled, let self else { return }
+            self.applyQuery()
+        }
+    }
+
     private func applyQuery() {
+        searchDebounceTask?.cancel()
+        searchDebounceTask = nil
         var q = HistoryQuery(search: search, favoritesOnly: favoritesOnly, modelID: modelID, from: date.start(now: Date()))
         if let k = kind.kind { q.kinds = [k] }
         if let voice {
@@ -352,6 +414,7 @@ final class HistoryModel {
     #if DEBUG
     /// Fixtures and the headless runner: waits until the store reflects the current query.
     func waitForResults() async {
+        await searchDebounceTask?.value
         for _ in 0..<200 {
             if !store.isLoading { break }
             try? await Task.sleep(for: .milliseconds(10))
@@ -410,14 +473,72 @@ enum HistoryHighlight {
         return a
     }
 
+    /// Earliest range of `text` matching any term, stopping early without scanning the whole string for all hits.
+    static func firstRange(in text: String, terms: [String]) -> Range<String.Index>? {
+        guard !terms.isEmpty else { return nil }
+        var earliest: Range<String.Index>?
+        for term in terms {
+            let limit = earliest?.lowerBound ?? text.endIndex
+            guard text.startIndex < limit else { continue }
+            var from = text.startIndex
+            let anywhere = term.unicodeScalars.contains { s in
+                s.properties.isIdeographic || (0x3040...0x30FF).contains(s.value) || (0xAC00...0xD7AF).contains(s.value)
+                    || (0x0E00...0x0E7F).contains(s.value)
+            }
+            while from < limit,
+                  let r = text.range(of: term, options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], range: from..<text.endIndex) {
+                if r.lowerBound >= limit { break }
+                let atWordStart = r.lowerBound == text.startIndex || {
+                    let prev = text[text.index(before: r.lowerBound)]
+                    return !(prev.isLetter || prev.isNumber)
+                }()
+                if anywhere || atWordStart {
+                    var end = r.upperBound
+                    while !anywhere, end < text.endIndex, text[end].isLetter || text[end].isNumber { end = text.index(after: end) }
+                    earliest = r.lowerBound..<end
+                    break
+                }
+                from = r.upperBound
+            }
+        }
+        return earliest
+    }
+
+    /// Flattens newlines in a bounded prefix of `slice` into a single-line excerpt up to `length` characters.
+    private static func flattenPrefix(_ slice: Substring, maxLength: Int) -> String {
+        var out = ""
+        out.reserveCapacity(min(slice.utf8.count, maxLength + 16))
+        var count = 0
+        var inNewline = false
+        for c in slice {
+            if c.isNewline {
+                if count > 0 { inNewline = true }
+                continue
+            }
+            if inNewline {
+                if count >= maxLength { out.append("…"); return out }
+                out.append(" ")
+                count += 1
+                inNewline = false
+            }
+            if count >= maxLength { out.append("…"); return out }
+            out.append(c)
+            count += 1
+        }
+        return out
+    }
+
     /// A short window of `text` around its first match (or its start, with no match), on one line.
+    /// Avoids splitting/copying the entire transcript when only a short excerpt is displayed.
     static func snippet(_ text: String, terms: [String], length: Int = 240) -> (text: String, matched: Bool) {
-        let flat = text.split(whereSeparator: \.isNewline).joined(separator: " ")
-        func cut(_ s: Substring) -> String { s.count > length ? String(s.prefix(length)) + "…" : String(s) }
-        guard let first = ranges(in: flat, terms: terms).first else { return (cut(flat[...]), false) }
+        guard !terms.isEmpty, let first = firstRange(in: text, terms: terms) else {
+            return (flattenPrefix(text[...], maxLength: length), false)
+        }
         let lead = 36
-        var start = flat.index(first.lowerBound, offsetBy: -lead, limitedBy: flat.startIndex) ?? flat.startIndex
-        if start > flat.startIndex, let space = flat[start..<first.lowerBound].firstIndex(of: " ") { start = flat.index(after: space) }
-        return ((start > flat.startIndex ? "…" : "") + cut(flat[start...]), true)
+        var start = text.index(first.lowerBound, offsetBy: -lead, limitedBy: text.startIndex) ?? text.startIndex
+        if start > text.startIndex, let space = text[start..<first.lowerBound].firstIndex(where: { $0 == " " || $0.isNewline }) {
+            start = text.index(after: space)
+        }
+        return ((start > text.startIndex ? "…" : "") + flattenPrefix(text[start...], maxLength: length), true)
     }
 }

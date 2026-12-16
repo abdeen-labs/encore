@@ -16,7 +16,15 @@ public final class AudioPlayer: Identifiable {
     /// Second line for the global mini-player (voice, model…).
     public var subtitle: String?
     /// Peaks of the loaded audio, when whoever loaded it has them, so the mini-player can draw the same waveform.
-    public var waveform: WaveformPeaks?
+    public var waveform: WaveformPeaks? {
+        didSet {
+            if waveform != oldValue {
+                waveformDisplayGain = waveform?.displayGain() ?? 1
+            }
+        }
+    }
+    /// Cached display gain for `waveform`, computed once when `waveform` changes instead of on every playback tick.
+    public private(set) var waveformDisplayGain: Float = 1
     /// The file being played (nil for buffer content).
     public private(set) var url: URL?
     public private(set) var duration: TimeInterval = 0

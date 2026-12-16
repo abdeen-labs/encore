@@ -406,6 +406,8 @@ final class ResamplingSource: ChunkSource {
     private let inFormat: AVAudioFormat
     private let outFormat: AVAudioFormat
     private let chunkFrames: AVAudioFrameCount
+    private let outBuffer: AVAudioPCMBuffer
+    private var inBuffer: AVAudioPCMBuffer?
     private var inputEnded = false
     private var finished = false
     private var pullError: Error?
@@ -415,7 +417,8 @@ final class ResamplingSource: ChunkSource {
     init(_ input: ChunkSource, to rate: Double, chunkFrames: Int, mastering: Bool = false) throws {
         guard let inFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: input.sampleRate, channels: 1, interleaved: false),
               let outFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 1, interleaved: false),
-              let converter = AVAudioConverter(from: inFormat, to: outFormat) else {
+              let converter = AVAudioConverter(from: inFormat, to: outFormat),
+              let outBuffer = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: AVAudioFrameCount(chunkFrames)) else {
             throw AudioError.invalidArgument("Can't resample \(input.sampleRate) Hz to \(rate) Hz.")
         }
         converter.sampleRateConverterQuality = AVAudioQuality.max.rawValue
@@ -423,15 +426,16 @@ final class ResamplingSource: ChunkSource {
         self.input = input; sampleRate = rate; self.converter = converter
         self.inFormat = inFormat; self.outFormat = outFormat
         self.chunkFrames = AVAudioFrameCount(chunkFrames)
+        self.outBuffer = outBuffer
     }
 
     func seek(to range: ClosedRange<TimeInterval>) throws { try input.seek(to: range) }
 
     func next() throws -> [Float]? {
         guard !finished else { return nil }
-        guard let out = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: chunkFrames) else { return nil }
+        outBuffer.frameLength = 0
         var error: NSError?
-        let status = converter.convert(to: out, error: &error) { [self] _, inputStatus in
+        let status = converter.convert(to: outBuffer, error: &error) { [self] _, inputStatus in
             if inputEnded { inputStatus.pointee = .endOfStream; return nil }
             do {
                 guard let samples = try input.next(), !samples.isEmpty else {
@@ -439,8 +443,16 @@ final class ResamplingSource: ChunkSource {
                     inputStatus.pointee = .endOfStream
                     return nil
                 }
-                let buffer = AVAudioPCMBuffer(pcmFormat: inFormat, frameCapacity: AVAudioFrameCount(samples.count))!
-                buffer.frameLength = AVAudioFrameCount(samples.count)
+                let need = AVAudioFrameCount(samples.count)
+                let buffer: AVAudioPCMBuffer
+                if let existing = inBuffer, existing.frameCapacity >= need {
+                    buffer = existing
+                } else {
+                    let created = AVAudioPCMBuffer(pcmFormat: inFormat, frameCapacity: need)!
+                    inBuffer = created
+                    buffer = created
+                }
+                buffer.frameLength = need
                 samples.withUnsafeBufferPointer { buffer.floatChannelData![0].update(from: $0.baseAddress!, count: samples.count) }
                 inputStatus.pointee = .haveData
                 return buffer
@@ -456,9 +468,9 @@ final class ResamplingSource: ChunkSource {
             throw AudioError.invalidArgument("Resampling failed: \(error?.localizedDescription ?? "unknown error")")
         }
         if status == .endOfStream { finished = true }
-        let n = Int(out.frameLength)
+        let n = Int(outBuffer.frameLength)
         if n == 0 { return finished ? nil : try next() }
-        return Array(UnsafeBufferPointer(start: out.floatChannelData![0], count: n))
+        return Array(UnsafeBufferPointer(start: outBuffer.floatChannelData![0], count: n))
     }
 }
 

@@ -78,6 +78,19 @@ public final class EncoreService: Sendable, Observable {
         (try? loadContext(manifest, variantID: variantID)) != nil
     }
 
+    /// Scans all variants of `models` in one deduplicated batch, matching `isDownloaded(_:variantID:)` semantics.
+    public func downloadedVariants(in models: [ModelManifest]) -> Set<ModelVariantKey> {
+        let pairs = models.flatMap { m in m.variants.map { (ModelVariantKey(m, $0), $0) } }
+        let statuses = hub.statuses(of: pairs.map(\.1))
+        var out = Set<ModelVariantKey>()
+        for ((key, _), status) in zip(pairs, statuses) {
+            let ready = status.repoDirectories != nil
+                || status.repos.allSatisfy { !$0.isVerified && $0.snapshotDirectory != nil && $0.presentFiles > 0 }
+            if ready { out.insert(key) }
+        }
+        return out
+    }
+
     /// Backends able to do `needs` for this model, in the order they'll be tried. Throws when there are none,
     /// saying whether setup would help.
     public func capableBackends(for manifest: ModelManifest, needs: EngineFeatures,

@@ -51,16 +51,45 @@ public struct TextChunker: Sendable {
 
     /// Chunks `text[range]`; returned ranges refer to `text`.
     public func chunks(of text: String, in range: Range<String.Index>) -> [TextChunk] {
+        chunks(of: text, in: range, startingUTF16Offset: nil)
+    }
+
+    func chunks(of text: String, in range: Range<String.Index>, startingUTF16Offset: Int?) -> [TextChunk] {
         let tags = TagLexer.scan(text, in: range).map(\.range)
         var out: [TextChunk] = []
         let paragraphs = Self.paragraphs(in: text, range: range)
+        var tagCursor = 0
+        // Track UTF-16 offset monotonically so converting chunk ranges to NSRange is O(N) instead of O(N^2) on Unicode strings.
+        var utf16Index: String.Index
+        var utf16Offset: Int
+        if let startOffset = startingUTF16Offset {
+            utf16Index = range.lowerBound
+            utf16Offset = startOffset
+        } else {
+            utf16Index = text.startIndex
+            utf16Offset = 0
+        }
+        func utf16Location(of idx: String.Index) -> Int {
+            if idx >= utf16Index {
+                utf16Offset += text.utf16.distance(from: utf16Index, to: idx)
+            } else {
+                utf16Offset -= text.utf16.distance(from: idx, to: utf16Index)
+            }
+            utf16Index = idx
+            return utf16Offset
+        }
         for (pi, para) in paragraphs.enumerated() {
-            let pieces = chunkParagraph(text, para, tags: tags)
+            while tagCursor < tags.count && tags[tagCursor].upperBound <= para.lowerBound { tagCursor += 1 }
+            var tagEnd = tagCursor
+            while tagEnd < tags.count && tags[tagEnd].lowerBound < para.upperBound { tagEnd += 1 }
+            let pieces = chunkParagraph(text, para, tags: tags[tagCursor..<tagEnd])
             for (i, piece) in pieces.enumerated() {
                 var boundary = piece.boundary
                 if i == pieces.count - 1 { boundary = pi == paragraphs.count - 1 ? .end : .paragraph }
+                let loc = utf16Location(of: piece.range.lowerBound)
+                let endLoc = utf16Location(of: piece.range.upperBound)
                 out.append(TextChunk(text: String(text[piece.range]), range: piece.range,
-                                     utf16Range: NSRange(piece.range, in: text), boundary: boundary))
+                                     utf16Range: NSRange(location: loc, length: endLoc - loc), boundary: boundary))
             }
         }
         return out
@@ -102,7 +131,7 @@ public struct TextChunker: Sendable {
 
     struct Piece { var range: Range<String.Index>; var boundary: ChunkBoundary }
 
-    private func chunkParagraph(_ text: String, _ para: Range<String.Index>, tags: [Range<String.Index>]) -> [Piece] {
+    private func chunkParagraph(_ text: String, _ para: Range<String.Index>, tags: ArraySlice<Range<String.Index>>) -> [Piece] {
         let limit = maxCharacters
         var idx: [String.Index] = []
         var chars: [Character] = []
@@ -226,7 +255,7 @@ public struct TextChunker: Sendable {
     static let sentenceFinalAbbreviations: Set<String> = ["etc", "inc", "ltd", "co", "corp", "al", "bros"]
 
     /// `result[p]` = how good a place offset `p` (between chars[p-1] and chars[p]) is to end a chunk.
-    static func breakStrengths(_ text: String, chars: [Character], idx: [String.Index], tags: [Range<String.Index>]) -> [BreakStrength] {
+    static func breakStrengths(_ text: String, chars: [Character], idx: [String.Index], tags: ArraySlice<Range<String.Index>>) -> [BreakStrength] {
         let n = chars.count
         var s = [BreakStrength](repeating: .none, count: n + 1)
         func raise(_ p: Int, _ v: BreakStrength) {
@@ -234,11 +263,20 @@ public struct TextChunker: Sendable {
             s[p] = v
         }
 
-        // Words: at whitespace.
-        for p in 1..<n where chars[p].isWhitespace != chars[p - 1].isWhitespace { raise(p, .word) }
+        // Words: at whitespace. Also detect any non-ASCII no-space script in the same pass.
+        var hasNoSpaceScript = false
+        var prevWS = n > 0 ? chars[0].isWhitespace : false
+        if n > 0, chars[0].asciiValue == nil, TextClass.isNoSpaceScript(chars[0]) { hasNoSpaceScript = true }
+        for p in 1..<n {
+            let c = chars[p]
+            let ws = c.isWhitespace
+            if ws != prevWS { raise(p, .word) }
+            prevWS = ws
+            if !hasNoSpaceScript, c.asciiValue == nil, TextClass.isNoSpaceScript(c) { hasNoSpaceScript = true }
+        }
 
         // Words in scripts without spaces: ask the system word segmenter.
-        if chars.contains(where: TextClass.isNoSpaceScript) {
+        if hasNoSpaceScript {
             let range = idx[0]..<idx[n]
             var offsetOf: [String.Index: Int] = [:]
             offsetOf.reserveCapacity(n + 1)
@@ -252,6 +290,13 @@ public struct TextChunker: Sendable {
         // Clauses: punctuation followed by space (or fullwidth punctuation), and single line breaks.
         for p in 0..<n {
             let c = chars[p]
+            if let a = c.asciiValue {
+                if a == 0x0A || a == 0x0D { raise(p + 1, .clause); raise(p, .clause); continue }
+                if a == 0x2C || a == 0x3B || a == 0x3A { // ',' ';' ':'
+                    if p + 1 == n || chars[p + 1].isWhitespace { raise(p + 1, .clause) }
+                }
+                continue
+            }
             if c.isNewline { raise(p + 1, .clause); raise(p, .clause); continue }
             if clausePunctuation.contains(c) {
                 if fullwidthClausePunctuation.contains(c) || p + 1 == n || chars[p + 1].isWhitespace { raise(p + 1, .clause) }
@@ -261,7 +306,12 @@ public struct TextChunker: Sendable {
         // Sentences.
         var p = 0
         while p < n {
-            guard terminators.contains(chars[p]) else { p += 1; continue }
+            let c = chars[p]
+            if let a = c.asciiValue {
+                guard a == 0x2E || a == 0x21 || a == 0x3F else { p += 1; continue } // '.' '!' '?'
+            } else if !terminators.contains(c) {
+                p += 1; continue
+            }
             let clusterStart = p
             var j = p
             while j < n, terminators.contains(chars[j]) { j += 1 }

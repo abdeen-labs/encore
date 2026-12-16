@@ -71,6 +71,9 @@ final class ConversationsModel {
     @ObservationIgnored private var auditionFile: URL?
     @ObservationIgnored private var pendingResultID: UUID?
     @ObservationIgnored private var pendingReused = 0
+    @ObservationIgnored private var draftTask: Task<Void, Never>?
+    @ObservationIgnored private var lineProblemCache: (key: Int, value: (index: Int, message: String)?)?
+    @ObservationIgnored private var keyPrefixCache: (key: Int, prefix: String, suffix: String)?
 
     init(service: EncoreService, settings: AppSettings, voices: VoiceLibrary, pronunciations: PronunciationStore,
          shelf: ModelShelf, drafts: UserDefaults?) {
@@ -92,6 +95,8 @@ final class ConversationsModel {
     }
 
     isolated deinit {
+        draftTask?.cancel()
+        flushDraftNow()
         if let auditionFile { try? FileManager.default.removeItem(at: auditionFile) }
     }
 
@@ -168,19 +173,29 @@ final class ConversationsModel {
                             voices: ScriptVoiceDirectory(library: m.capabilities.cloning ? voices.voices : [], presets: m.presetVoices))
     }
 
-    /// The first line problem that stops a render (an error from the planner), with the line's number.
+    /// The first line problem that stops a render (an error from the parser), with the line's number.
+    /// Builds one `ScriptParser` (not a full `ScriptPlanner` with chunker + pronunciations per line) and caches
+    /// the result per script/model/library fingerprint so SwiftUI body passes stay O(1) when unchanged.
     var lineProblem: (index: Int, message: String)? {
         guard let m = manifest else { return nil }
         let library = voices.voices
-        let entries = pronunciations.entries.filter(\.enabled)
+        var h = Hasher()
+        h.combine(m.id)
+        for v in library { h.combine(v.id); h.combine(v.name) }
+        for line in script.lines { h.combine(line.text) }
+        let fingerprint = h.finalize()
+        if let cache = lineProblemCache, cache.key == fingerprint { return cache.value }
+
+        let parser = ScriptParser(vocabulary: TagVocabulary(manifest: m),
+                                  voices: ScriptVoiceDirectory(library: library, presets: m.presetVoices))
+        var found: (index: Int, message: String)?
         for (i, line) in script.lines.enumerated() where !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            var r = SpeechRequest(modelID: m.id, text: line.text)
-            r.voice = speaker(line.speakerID)?.voice ?? .automatic
-            let plan = ScriptPlanner(request: r, manifest: m, library: library, pronunciations: entries).plan(line.text)
-            if let name = plan.parsed.unknownVoiceNames.first { return (i, "Line \(i + 1): no voice called “\(name)”.") }
-            if let e = plan.issues.first(where: { $0.severity == .error }) { return (i, "Line \(i + 1): \(e.message)") }
+            let parsed = parser.parse(line.text)
+            if let name = parsed.unknownVoiceNames.first { found = (i, "Line \(i + 1): no voice called “\(name)”."); break }
+            if let e = parsed.issues.first(where: { $0.severity == .error }) { found = (i, "Line \(i + 1): \(e.message)"); break }
         }
-        return nil
+        lineProblemCache = (fingerprint, found)
+        return found
     }
 
     var blockedReason: String? {
@@ -249,12 +264,31 @@ final class ConversationsModel {
     /// Everything that shapes a line's audio (mirrors what the service keys its line cache on).
     private func key(for line: ConversationScript.Line) -> String {
         guard let m = manifest else { return "" }
+        let (prefix, suffix) = sharedKeyBookends(for: m)
         let voice = speaker(line.speakerID)?.voice ?? .automatic
-        var parts = [m.id, shelf.preferredVariant(m, requested: choice?.variantID).id, language ?? "", "\(voice)", line.text]
-        parts += ParameterValues.normalized(parameters, for: m).sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
-        if case .library(let id) = voice, let v = voices.voice(id) { parts.append("\(v.transcript)|\(v.duration)") }
-        for e in pronunciations.entries where e.enabled { parts.append("\(e.term)>\(e.replacement)|\(e.caseSensitive)") }
-        return parts.joined(separator: "\u{1F}")
+        var middle = "\(voice)\u{1F}\(line.text)"
+        if case .library(let id) = voice, let v = voices.voice(id) {
+            middle += "\u{1F}\(v.transcript)|\(v.duration)"
+        }
+        return suffix.isEmpty ? "\(prefix)\u{1F}\(middle)" : "\(prefix)\u{1F}\(middle)\u{1F}\(suffix)"
+    }
+
+    /// Cached model/variant/language/parameters/pronunciations portions of the line cache key, computed once instead of per line.
+    private func sharedKeyBookends(for m: ModelManifest) -> (prefix: String, suffix: String) {
+        let variantID = shelf.preferredVariant(m, requested: choice?.variantID).id
+        let entries = pronunciations.entries
+        var h = Hasher()
+        h.combine(m.id); h.combine(variantID); h.combine(language); h.combine(parameters)
+        for e in entries where e.enabled { h.combine(e) }
+        let fingerprint = h.finalize()
+        if let cache = keyPrefixCache, cache.key == fingerprint { return (cache.prefix, cache.suffix) }
+
+        let prefix = "\(m.id)\u{1F}\(variantID)\u{1F}\(language ?? "")"
+        var tail = ParameterValues.normalized(parameters, for: m).sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
+        for e in entries where e.enabled { tail.append("\(e.term)>\(e.replacement)|\(e.caseSensitive)") }
+        let suffix = tail.joined(separator: "\u{1F}")
+        keyPrefixCache = (fingerprint, prefix, suffix)
+        return (prefix, suffix)
     }
 
     // MARK: Editing the cast
@@ -699,6 +733,16 @@ final class ConversationsModel {
     private static let draftKey = "Conversations.draft"
 
     private func saveDraft() {
+        guard drafts != nil, !restoring else { return }
+        draftTask?.cancel()
+        draftTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled, let self else { return }
+            self.flushDraftNow()
+        }
+    }
+
+    private func flushDraftNow() {
         guard let drafts, !restoring else { return }
         let d = Draft(script: script, tints: tints, pauseSeconds: pauseSeconds, choice: choice, language: language,
                       parameters: parameters, post: post, reuseLines: reuseLines, resultID: result?.record.id)

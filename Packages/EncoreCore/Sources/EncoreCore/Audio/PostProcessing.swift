@@ -8,38 +8,65 @@ struct EnergyEnvelope {
     let sampleRate: Double
     /// dBFS per frame (−∞ for digital silence); RMS where a full-scale sine reads −3 dB.
     var levels: [Double] = []
+    /// Mean-square linear power per frame (matches `10^(level / 10)` without recomputing `pow`).
+    var powers: [Double] = []
     private var sq: Float = 0
     private var n = 0
     private(set) var sampleCount = 0
 
-    init(sampleRate: Double) {
+    init(sampleRate: Double, expectedFrames: Int = 0) {
         self.sampleRate = sampleRate
         frameLength = max(1, Int((sampleRate * Self.frameDuration).rounded()))
+        if expectedFrames > 0 {
+            levels.reserveCapacity(expectedFrames)
+            powers.reserveCapacity(expectedFrames)
+        }
     }
 
     init(buffer: AudioBuffer) {
-        self.init(sampleRate: buffer.sampleRate)
+        let fl = max(1, Int((buffer.sampleRate * Self.frameDuration).rounded()))
+        self.init(sampleRate: buffer.sampleRate, expectedFrames: (buffer.samples.count + fl - 1) / fl)
         buffer.samples.withUnsafeBufferPointer { add($0) }
         flush()
     }
 
     mutating func add(_ samples: UnsafeBufferPointer<Float>) {
         guard let base = samples.baseAddress else { return }
-        sampleCount += samples.count
+        let total = samples.count
+        sampleCount += total
         var i = 0
-        while i < samples.count {
-            let take = min(frameLength - n, samples.count - i)
+        let fl = frameLength
+        if n > 0 {
+            let take = min(fl - n, total)
+            var s: Float = 0
+            vDSP_svesq(base, 1, &s, vDSP_Length(take))
+            sq += s; n += take; i = take
+            if n == fl { emit() }
+        }
+        let invFl = 1.0 / Double(fl)
+        let vFl = vDSP_Length(fl)
+        while i + fl <= total {
+            var s: Float = 0
+            vDSP_svesq(base + i, 1, &s, vFl)
+            let power = Double(s) * invFl
+            powers.append(power)
+            levels.append(power > 0 ? 10 * log10(power) : -.infinity)
+            i += fl
+        }
+        if i < total {
+            let take = total - i
             var s: Float = 0
             vDSP_svesq(base + i, 1, &s, vDSP_Length(take))
-            sq += s; n += take; i += take
-            if n == frameLength { emit() }
+            sq = s; n = take
         }
     }
 
     mutating func flush() { if n > 0 { emit() } }
 
     private mutating func emit() {
-        levels.append(AudioMath.decibels(Double((sq / Float(n)).squareRoot())))
+        let power = Double(sq) / Double(n)
+        powers.append(power)
+        levels.append(power > 0 ? 10 * log10(power) : -.infinity)
         sq = 0; n = 0
     }
 
@@ -133,9 +160,42 @@ public enum PostProcessor {
         }
         keep.append(cursor..<end)
 
-        let pieces = keep.map { AudioBuffer(samples: Array(buffer.samples[$0]), sampleRate: rate) }
-        var out = (try? AudioEdit.concatenate(pieces, crossfade: (Double(fade) + 0.5) / rate, curve: .equalPower))
-            ?? AudioBuffer(samples: Array(buffer.samples[start..<end]), sampleRate: rate)
+        // Assemble directly from slices into a single buffer, reusing crossfade gains across cuts.
+        var outSamples: [Float] = []
+        outSamples.reserveCapacity(keep.reduce(0) { $0 + $1.count })
+        if let first = keep.first {
+            outSamples.append(contentsOf: buffer.samples[first])
+            let defaultGains = fade > 1 ? AudioEdit.crossfadeGains(count: fade, curve: .equalPower) : (out: [], in: [])
+            var temp = [Float](repeating: 0, count: fade)
+            buffer.samples.withUnsafeBufferPointer { src in
+                let srcBase = src.baseAddress!
+                for range in keep.dropFirst() {
+                    let pieceCount = range.count
+                    let f = min(fade, outSamples.count, pieceCount)
+                    if f > 1 {
+                        let (fadeOut, fadeIn) = f == fade ? defaultGains : AudioEdit.crossfadeGains(count: f, curve: .equalPower)
+                        let overlapStart = outSamples.count - f
+                        if temp.count < f { temp = [Float](repeating: 0, count: f) }
+                        let vF = vDSP_Length(f)
+                        outSamples.withUnsafeMutableBufferPointer { dst in
+                            fadeOut.withUnsafeBufferPointer { fo in
+                                vDSP_vmul(dst.baseAddress! + overlapStart, 1, fo.baseAddress!, 1, dst.baseAddress! + overlapStart, 1, vF)
+                            }
+                            fadeIn.withUnsafeBufferPointer { fi in
+                                vDSP_vmul(srcBase + range.lowerBound, 1, fi.baseAddress!, 1, &temp, 1, vF)
+                            }
+                            vDSP_vadd(dst.baseAddress! + overlapStart, 1, temp, 1, dst.baseAddress! + overlapStart, 1, vF)
+                        }
+                        if f < pieceCount {
+                            outSamples.append(contentsOf: buffer.samples[(range.lowerBound + f)..<range.upperBound])
+                        }
+                    } else {
+                        outSamples.append(contentsOf: buffer.samples[range])
+                    }
+                }
+            }
+        }
+        var out = AudioBuffer(samples: outSamples, sampleRate: rate)
         // Fade the outer edges only when we actually cut into non-silent material.
         AudioEdit.applyFades(&out.samples, fadeIn: start > 0 ? min(fade, pad) : 0,
                              fadeOut: end < buffer.samples.count ? min(fade, pad) : 0)

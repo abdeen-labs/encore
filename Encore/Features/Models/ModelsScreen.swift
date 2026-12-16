@@ -69,9 +69,10 @@ struct ModelsScreen: View {
 
     private func refresh() async {
         guard !library.isFixture else { return }
-        await downloads.refresh()
-        await library.refreshPlans(catalog: deps.catalog, shelf: deps.modelShelf)
-        await library.refreshFits(catalog: deps.catalog, runtime: service.runtime)
+        async let d: Void = downloads.refresh()
+        async let p: Void = library.refreshPlans(catalog: deps.catalog, shelf: deps.modelShelf)
+        async let f: Void = library.refreshFits(catalog: deps.catalog, runtime: service.runtime)
+        _ = await (d, p, f)
     }
 
     // MARK: Content

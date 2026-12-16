@@ -70,7 +70,7 @@ public struct ScriptPlanner: Sendable {
             case .pause(let s):
                 items.append(.pause(s, range: segment.range))
             case .speech:
-                for c in chunker.chunks(of: script, in: segment.range) {
+                for c in chunker.chunks(of: script, in: segment.range, startingUTF16Offset: segment.utf16Range.location) {
                     let text = pronunciations.apply(to: c.text).collapsingWhitespace()
                     guard !text.isEmpty else { continue }
                     items.append(.speech(.init(text: text, sourceText: c.text, voice: segment.voice, range: c.range,

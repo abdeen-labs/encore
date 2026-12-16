@@ -78,38 +78,44 @@ enum TagLexer {
     static func scan(_ text: String, in range: Range<String.Index>? = nil) -> [TagToken] {
         let range = range ?? text.startIndex..<text.endIndex
         var tokens: [TagToken] = []
+        let utf8 = text.utf8
         var i = range.lowerBound
         let end = range.upperBound
         while i < end {
-            let c = text[i]
-            if c == "[" || c == "<" {
-                let square = c == "["
-                let open = square ? Character("[") : Character("<")
-                let close = square ? Character("]") : Character(">")
-                let limit = square ? maxSquareLength : maxAngleLength
-                var j = text.index(after: i)
-                if !square {
-                    guard j < end, text[j].isLetter || text[j] == "/" else { i = j; continue }
-                }
-                var count = 0
-                var closed: String.Index?
-                while j < end, count <= limit {
-                    let d = text[j]
-                    if d == close { closed = j; break }
-                    if d == open || d.isNewline { break }
-                    j = text.index(after: j); count += 1
-                }
-                if let closed {
-                    let inner = text[text.index(after: i)..<closed]
-                    if !inner.trimmed().isEmpty {
-                        let after = text.index(after: closed)
-                        tokens.append(TagToken(range: i..<after, delimiter: square ? .square : .angle, inner: inner))
-                        i = after
-                        continue
+            let b = utf8[i]
+            if b == 0x5B || b == 0x3C { // '[' or '<'
+                let c = text[i]
+                if c == "[" || c == "<" {
+                    let square = c == "["
+                    let open = square ? Character("[") : Character("<")
+                    let close = square ? Character("]") : Character(">")
+                    let limit = square ? maxSquareLength : maxAngleLength
+                    var j = text.index(after: i)
+                    if !square {
+                        guard j < end, text[j].isLetter || text[j] == "/" else { i = j; continue }
                     }
+                    var count = 0
+                    var closed: String.Index?
+                    while j < end, count <= limit {
+                        let d = text[j]
+                        if d == close { closed = j; break }
+                        if d == open || d.isNewline { break }
+                        j = text.index(after: j); count += 1
+                    }
+                    if let closed {
+                        let inner = text[text.index(after: i)..<closed]
+                        if !inner.trimmed().isEmpty {
+                            let after = text.index(after: closed)
+                            tokens.append(TagToken(range: i..<after, delimiter: square ? .square : .angle, inner: inner))
+                            i = after
+                            continue
+                        }
+                    }
+                    i = text.index(after: i)
+                    continue
                 }
             }
-            i = text.index(after: i)
+            i = utf8.index(after: i)
         }
         return tokens
     }
@@ -185,11 +191,17 @@ public struct ScriptVoiceDirectory: Sendable {
         public var selection: VoiceSelection
         public init(name: String, selection: VoiceSelection) { self.name = name; self.selection = selection }
     }
-    public var entries: [Entry]
+    public var entries: [Entry] {
+        didSet { cache = LazyLookup(entries: entries) }
+    }
+    private var cache: LazyLookup
 
     public static let empty = ScriptVoiceDirectory(entries: [])
 
-    public init(entries: [Entry]) { self.entries = entries }
+    public init(entries: [Entry]) {
+        self.entries = entries
+        self.cache = LazyLookup(entries: entries)
+    }
 
     public init(library: [Voice], presets: [PresetVoice] = []) {
         var e = library.map { Entry(name: $0.name, selection: .library($0.id)) }
@@ -197,13 +209,36 @@ public struct ScriptVoiceDirectory: Sendable {
             e.append(Entry(name: p.name, selection: .preset(p.id)))
             if p.id != p.name { e.append(Entry(name: p.id, selection: .preset(p.id))) }
         }
-        entries = e
+        self.init(entries: e)
     }
 
     public func resolve(_ name: String) -> VoiceSelection? {
         let key = Self.key(name)
         guard !key.isEmpty else { return nil }
-        return entries.first { Self.key($0.name) == key }?.selection
+        return cache.resolve(key)
+    }
+
+    /// Thread-safe lazy dictionary so constructing a `ScriptVoiceDirectory` costs nothing when a script has no `[voice:]` tags.
+    private final class LazyLookup: @unchecked Sendable {
+        private let lock = NSLock()
+        private let entries: [Entry]
+        private var map: [String: VoiceSelection]?
+
+        init(entries: [Entry]) { self.entries = entries }
+
+        func resolve(_ key: String) -> VoiceSelection? {
+            lock.lock()
+            defer { lock.unlock() }
+            if let map { return map[key] }
+            var built: [String: VoiceSelection] = [:]
+            built.reserveCapacity(entries.count)
+            for entry in entries {
+                let k = ScriptVoiceDirectory.key(entry.name)
+                if !k.isEmpty, built[k] == nil { built[k] = entry.selection }
+            }
+            map = built
+            return built[key]
+        }
     }
 
     static func key(_ s: String) -> String {
@@ -234,7 +269,21 @@ public struct ScriptParser: Sendable {
         var currentVoice: VoiceSelection?
         var cursor = text.startIndex
 
-        func ns(_ r: Range<String.Index>) -> NSRange { NSRange(r, in: text) }
+        var utf16Index = text.startIndex
+        var utf16Offset = 0
+        func ns(_ r: Range<String.Index>) -> NSRange {
+            if r.lowerBound >= utf16Index {
+                utf16Offset += text.utf16.distance(from: utf16Index, to: r.lowerBound)
+            } else {
+                utf16Offset -= text.utf16.distance(from: r.lowerBound, to: utf16Index)
+            }
+            utf16Index = r.lowerBound
+            let loc = utf16Offset
+            let len = text.utf16.distance(from: r.lowerBound, to: r.upperBound)
+            utf16Index = r.upperBound
+            utf16Offset = loc + len
+            return NSRange(location: loc, length: len)
+        }
         func issue(_ severity: ScriptIssue.Severity, _ message: String, _ r: Range<String.Index>) {
             result.issues.append(ScriptIssue(severity: severity, message: message, range: r, utf16Range: ns(r)))
         }
@@ -408,10 +457,11 @@ public struct ScriptParser: Sendable {
         return .malformedPause("A break needs time=\"…\" or strength=\"…\".")
     }
 
+    private static let attributeRegex = try? NSRegularExpression(pattern: #"([A-Za-z_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>/]+))"#)
+
     private static func attributes(_ s: String) -> [String: String] {
         var out: [String: String] = [:]
-        let pattern = #"([A-Za-z_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>/]+))"#
-        guard let re = try? NSRegularExpression(pattern: pattern) else { return out }
+        guard let re = attributeRegex else { return out }
         let ns = s as NSString
         for m in re.matches(in: s, range: NSRange(location: 0, length: ns.length)) {
             let key = ns.substring(with: m.range(at: 1)).lowercased()

@@ -74,13 +74,11 @@ public final class ModelDownloadCenter {
     public func refresh(verifyOnline: Bool = true) async {
         guard !isShowingFixture else { return }
         let pairs = catalog.models.flatMap { m in m.variants.map { (ModelVariantKey(m, $0), $0) } }
+        let variants = pairs.map(\.1)
         let store = self.store, service = self.service
         let results = await Task.detached(priority: .utility) { () -> [(ModelVariantKey, HubVariantStatus)] in
-            var out: [(ModelVariantKey, HubVariantStatus)] = []
-            for (key, variant) in pairs {
-                out.append((key, verifyOnline ? await store.status(of: variant, service: service) : store.status(of: variant)))
-            }
-            return out
+            let statuses = verifyOnline ? await store.statuses(of: variants, service: service) : store.statuses(of: variants)
+            return Array(zip(pairs.map(\.0), statuses))
         }.value
         for (key, status) in results { apply(status, to: key) }
         await refreshDiskUsage()

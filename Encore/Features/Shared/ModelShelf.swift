@@ -120,7 +120,7 @@ final class ModelShelf {
     }
 
     func hasDownloadedModel(for task: ModelTask, requiring: ModelRequirement = []) -> Bool {
-        manifests(for: task, requiring: requiring).contains(where: isAnyVariantDownloaded)
+        catalog.models(for: task).contains { requiring.isSatisfied(by: $0.capabilities) && isAnyVariantDownloaded($0) }
     }
 
     func runtime(for manifest: ModelManifest, requiring: ModelRequirement = []) -> RuntimeVerdict? {
@@ -166,10 +166,8 @@ final class ModelShelf {
         let service = self.service
         let models = catalog.models
         scanTask = Task { [weak self] in
-            let found = await Task.detached(priority: .userInitiated) { () -> Set<ModelVariantKey> in
-                var out = Set<ModelVariantKey>()
-                for m in models { for v in m.variants where service.isDownloaded(m, variantID: v.id) { out.insert(ModelVariantKey(m, v)) } }
-                return out
+            let found = await Task.detached(priority: .userInitiated) {
+                service.downloadedVariants(in: models)
             }.value
             guard let self, !Task.isCancelled else { return }
             if self.downloaded != found { self.downloaded = found }

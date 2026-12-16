@@ -1,3 +1,4 @@
+import Accelerate
 import Foundation
 
 /// A span of the source recording, in seconds.
@@ -56,27 +57,45 @@ public enum SpeechSegmenter {
         }
         let threshold = env.silenceThreshold(override: options.thresholdDB)
         let runs = env.silentRuns(threshold: threshold).filter { $0.count >= 3 } // ≥ 30 ms
-        // Smoothed level for the fallback "quietest point" search.
-        let smooth: [Double] = env.levels.indices.map { i in
-            let lo = max(0, i - 2), hi = min(frames, i + 3)
-            let p = env.levels[lo..<hi].reduce(0.0) { $0 + ($1.isFinite ? pow(10, $1 / 10) : 0) }
-            return p / Double(hi - lo)
+        // Smoothed power for the fallback "quietest point" search, computed lazily from linear powers (no `pow`).
+        var cachedSmooth: [Double]?
+        func smoothPower() -> [Double] {
+            if let s = cachedSmooth { return s }
+            let powers = env.powers
+            var out = [Double](repeating: 0, count: frames)
+            var prefix = [Double](repeating: 0, count: frames + 1)
+            for i in 0..<frames { prefix[i + 1] = prefix[i] + powers[i] }
+            for i in 0..<frames {
+                let lo = max(0, i - 2), hi = min(frames, i + 3)
+                out[i] = (prefix[hi] - prefix[lo]) / Double(hi - lo)
+            }
+            cachedSmooth = out
+            return out
         }
 
         let maxFrames = Int(options.maxDuration / frameTime)
         let minFrames = min(maxFrames / 2, Int(max(0, options.minDuration) / frameTime))
         var cuts: [(frame: Int, inPause: Bool)] = []
         var pos = 0
+        var runCursor = 0
         while frames - pos > maxFrames {
             let lo = pos + max(1, minFrames), hi = pos + maxFrames
+            // Advance past runs whose center lies before `lo` (since `pos` only increases, runs are sorted).
+            while runCursor < runs.count, (runs[runCursor].lowerBound + runs[runCursor].upperBound) / 2 < lo {
+                runCursor += 1
+            }
             // Best pause: long and late. Cut in its middle.
             var best: (frame: Int, score: Double)?
-            for run in runs {
+            var rIdx = runCursor
+            let invSpan = 0.15 / Double(max(1, hi - lo))
+            while rIdx < runs.count {
+                let run = runs[rIdx]
                 let center = (run.lowerBound + run.upperBound) / 2
-                guard center >= lo, center <= hi else { continue }
+                if center > hi { break }
                 let length = Double(run.count) * frameTime
-                let score = min(length, 0.8) + 0.15 * Double(center - lo) / Double(max(1, hi - lo))
+                let score = min(length, 0.8) + Double(center - lo) * invSpan
                 if best == nil || score > best!.score { best = (center, score) }
+                rIdx += 1
             }
             if let best {
                 cuts.append((best.frame, true))
@@ -84,9 +103,17 @@ public enum SpeechSegmenter {
             } else {
                 // No pause: quietest moment in the second half of the window.
                 // Among near-equally quiet frames (within 1 dB) take the latest, so segments stay long.
+                let smooth = smoothPower()
                 let from = max(lo, pos + maxFrames / 2)
-                let floor = (from...hi).map { smooth[$0] }.min() ?? 0
-                let quietest = (from...hi).last { smooth[$0] <= floor * 1.26 } ?? hi
+                var floor = smooth[from]
+                if from + 1 <= hi {
+                    for k in (from + 1)...hi where smooth[k] < floor { floor = smooth[k] }
+                }
+                let ceiling = floor * 1.26
+                var quietest = hi
+                for k in stride(from: hi, through: from, by: -1) where smooth[k] <= ceiling {
+                    quietest = k; break
+                }
                 cuts.append((quietest, false))
                 pos = quietest
             }
@@ -119,8 +146,13 @@ public enum SpeechSegmenter {
             length = max(length, offset + audio.samples.count, Int((piece.segment.end * sampleRate).rounded()))
         }
         var out = [Float](repeating: 0, count: length)
-        for (offset, samples) in placed {
-            for (i, s) in samples.enumerated() { out[offset + i] += s }
+        out.withUnsafeMutableBufferPointer { dst in
+            let dstBase = dst.baseAddress!
+            for (offset, samples) in placed where !samples.isEmpty {
+                samples.withUnsafeBufferPointer { src in
+                    vDSP_vadd(dstBase + offset, 1, src.baseAddress!, 1, dstBase + offset, 1, vDSP_Length(samples.count))
+                }
+            }
         }
         return AudioBuffer(samples: out, sampleRate: sampleRate)
     }

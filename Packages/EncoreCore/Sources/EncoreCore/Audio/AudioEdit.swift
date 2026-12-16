@@ -40,14 +40,34 @@ public enum AudioEdit {
         let rate = first.sampleRate
         var out = first.samples
         out.reserveCapacity(buffers.reduce(0) { $0 + $1.samples.count })
+        let nominalFade = Int(crossfade * rate)
+        var cachedGains: (count: Int, out: [Float], in: [Float])?
+        var temp: [Float] = []
         for next in buffers.dropFirst() {
             let piece = abs(next.sampleRate - rate) > 0.01 ? try resample(next, to: rate).samples : next.samples
-            let fade = min(Int(crossfade * rate), out.count, piece.count)
+            let fade = min(nominalFade, out.count, piece.count)
             if fade > 1 {
+                let fadeOut: [Float], fadeIn: [Float]
+                if let c = cachedGains, c.count == fade {
+                    fadeOut = c.out; fadeIn = c.in
+                } else {
+                    let g = crossfadeGains(count: fade, curve: curve)
+                    fadeOut = g.out; fadeIn = g.in
+                    if fade == nominalFade { cachedGains = (fade, fadeOut, fadeIn) }
+                }
                 let start = out.count - fade
-                let (fadeOut, fadeIn) = crossfadeGains(count: fade, curve: curve)
-                for i in 0..<fade {
-                    out[start + i] = out[start + i] * fadeOut[i] + piece[i] * fadeIn[i]
+                if temp.count < fade { temp = [Float](repeating: 0, count: fade) }
+                let vF = vDSP_Length(fade)
+                out.withUnsafeMutableBufferPointer { dst in
+                    fadeOut.withUnsafeBufferPointer { fo in
+                        vDSP_vmul(dst.baseAddress! + start, 1, fo.baseAddress!, 1, dst.baseAddress! + start, 1, vF)
+                    }
+                    piece.withUnsafeBufferPointer { src in
+                        fadeIn.withUnsafeBufferPointer { fi in
+                            vDSP_vmul(src.baseAddress!, 1, fi.baseAddress!, 1, &temp, 1, vF)
+                        }
+                    }
+                    vDSP_vadd(dst.baseAddress! + start, 1, temp, 1, dst.baseAddress! + start, 1, vF)
                 }
                 out += piece[fade...]
             } else {

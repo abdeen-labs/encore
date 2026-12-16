@@ -29,8 +29,8 @@ final class StudioModel {
     /// nil = the model's default / automatic.
     var language: String? { didSet { saveDraft() } }
     /// Style direction or voice description, for models that take one.
-    var instruct = "" { didSet { saveDraft() } }
-    var script = "" { didSet { saveDraft() } }
+    var instruct = "" { didSet { scheduleDraftSave() } }
+    var script = "" { didSet { scheduleDraftSave() } }
     /// Sparse: only values that differ from the model's defaults.
     var parameters: ParamValues = [:] { didSet { saveDraft() } }
     var post: PostProcessingOptions { didSet { saveDraft() } }
@@ -53,6 +53,7 @@ final class StudioModel {
     @ObservationIgnored private var perModel: [String: PerModel] = [:]
     @ObservationIgnored private var restoring = false
     @ObservationIgnored private var takesTask: Task<Void, Never>?
+    @ObservationIgnored private var draftTask: Task<Void, Never>?
     @ObservationIgnored private var planCache: (key: Int, plan: ScriptPlan)?
 
     private struct PerModel { var voice: VoiceSelection; var language: String?; var parameters: ParamValues; var instruct: String }
@@ -78,7 +79,7 @@ final class StudioModel {
                   shelf: deps.modelShelf, drafts: deps.drafts)
     }
 
-    isolated deinit { takesTask?.cancel() }
+    isolated deinit { takesTask?.cancel(); draftTask?.cancel(); saveDraft() }
 
     /// Picks a starting model once the cache has been scanned (keeps a restored draft's choice if it still exists).
     func prepare() async {
@@ -278,7 +279,19 @@ final class StudioModel {
 
     private static let draftKey = "Studio.draft"
 
+    private func scheduleDraftSave() {
+        guard drafts != nil, !restoring else { return }
+        draftTask?.cancel()
+        draftTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled, let self else { return }
+            self.saveDraft()
+        }
+    }
+
     private func saveDraft() {
+        draftTask?.cancel()
+        draftTask = nil
         guard let drafts, !restoring else { return }
         let d = Draft(choice: choice, voice: voice, language: language, instruct: instruct, script: script,
                       parameters: parameters, post: post, autoChunk: autoChunk)

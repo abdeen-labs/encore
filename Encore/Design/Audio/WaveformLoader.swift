@@ -66,21 +66,40 @@ import Observation
         await work?.value
     }
 
+    /// Probes duration and sample rate without decoding the audio file (used by `.minimal` players with no waveform).
+    func probe(url: URL) async {
+        guard duration == 0 else { return }
+        let key = WaveformCache.key(for: url)
+        if let cached = WaveformCache.shared[key] {
+            loadedKey = key
+            apply(cached)
+            return
+        }
+        if let info = try? await AudioReader.probe(url) {
+            if duration == 0 { duration = info.duration }
+            if sampleRate == 0 { sampleRate = info.sampleRate }
+        }
+    }
+
     private func read(url: URL, key: String) async {
         isLoading = true
         defer { if loadedKey == key { isLoading = false } }
-        if let info = try? await AudioReader.probe(url), loadedKey == key {
-            duration = info.duration
-            sampleRate = info.sampleRate
-        }
         do {
-            let result = try await WaveformPeaks.compute(fileAt: url, bucketsPerSecond: 200) { [weak self] partial in
+            // Single open: `onInfo` populates duration/sampleRate as soon as headers are read, avoiding a separate probe pass.
+            let result = try await WaveformPeaks.compute(fileAt: url, bucketsPerSecond: 200, onInfo: { [weak self] info in
+                let loader = self
+                Task { @MainActor in
+                    guard let self = loader, self.loadedKey == key else { return }
+                    self.duration = info.duration
+                    self.sampleRate = info.sampleRate
+                }
+            }, onUpdate: { [weak self] partial in
                 let loader = self
                 Task { @MainActor in
                     guard let self = loader, self.loadedKey == key, !(self.peaks?.isComplete ?? false) else { return }
                     self.apply(partial)
                 }
-            }
+            })
             WaveformCache.shared[key] = result
             guard loadedKey == key else { return }
             apply(result)
@@ -95,17 +114,11 @@ import Observation
         self.peaks = peaks
         if duration == 0 || peaks.isComplete { duration = peaks.duration }
         if sampleRate == 0 { sampleRate = peaks.sampleRate }
-        displayGain = Self.gain(for: peaks)
+        displayGain = peaks.displayGain()
     }
 
     nonisolated static func gain(for peaks: WaveformPeaks) -> Float {
-        guard peaks.count > 0 else { return 1 }
-        var hi: Float = 0, lo: Float = 0
-        vDSP_maxv(peaks.maxs, 1, &hi, vDSP_Length(peaks.count))
-        vDSP_minv(peaks.mins, 1, &lo, vDSP_Length(peaks.count))
-        let peak = max(hi, -lo)
-        guard peak > 0.0005 else { return 1 }
-        return min(8, 0.92 / peak)
+        peaks.displayGain()
     }
 }
 
@@ -117,9 +130,10 @@ import Observation
     private let budget = 6_000_000 // base buckets (~72 MB)
 
     static func key(for url: URL) -> String {
-        let date = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)?
-            .timeIntervalSince1970 ?? 0
-        return "\(url.standardizedFileURL.path)#\(date)"
+        let path = url.standardizedFileURL.path
+        var st = stat()
+        let mtime = stat(path, &st) == 0 ? "\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec)" : "0"
+        return "\(path)#\(mtime)"
     }
 
     subscript(key: String) -> WaveformPeaks? {

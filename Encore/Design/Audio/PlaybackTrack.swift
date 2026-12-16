@@ -20,15 +20,18 @@ final class PlaybackTrack: Identifiable {
     private(set) var loadError: String?
     /// Where playback starts when the player isn't loaded yet (for previews: where the playhead is drawn).
     private var pendingStart: TimeInterval = 0
+    /// Optional duration already known from metadata (e.g. a History record), so `.minimal` rows never hit disk.
+    private let knownDuration: TimeInterval
 
-    convenience init(url: URL, title: String, subtitle: String? = nil) {
-        self.init(source: .file(url), title: title, subtitle: subtitle)
+    convenience init(url: URL, title: String, subtitle: String? = nil, knownDuration: TimeInterval = 0) {
+        self.init(source: .file(url), title: title, subtitle: subtitle, knownDuration: knownDuration)
     }
 
-    init(source: AudioSource, title: String, subtitle: String? = nil, previewTime: TimeInterval = 0) {
+    init(source: AudioSource, title: String, subtitle: String? = nil, previewTime: TimeInterval = 0, knownDuration: TimeInterval = 0) {
         self.source = source
         self.title = title
         self.subtitle = subtitle
+        self.knownDuration = knownDuration
         if case .preview(let peaks) = source {
             loader = WaveformLoader(peaks: peaks)
             pendingStart = previewTime
@@ -54,7 +57,8 @@ final class PlaybackTrack: Identifiable {
 
     var duration: TimeInterval {
         if let p = player, p.isLoaded, p.duration > 0 { return p.duration }
-        return max(loader.duration, loader.peaks?.duration ?? 0)
+        let loaded = max(loader.duration, loader.peaks?.duration ?? 0)
+        return loaded > 0 ? loaded : knownDuration
     }
     var currentTime: TimeInterval {
         if let p = player, p.isLoaded { return p.currentTime }
@@ -72,6 +76,15 @@ final class PlaybackTrack: Identifiable {
         case .preview: break
         }
         player?.waveform = loader.peaks
+    }
+
+    /// Probes duration only, without decoding the audio file (used by `.minimal` rows that don't show a waveform).
+    func probeDuration() async {
+        guard duration == 0 else { return }
+        switch source {
+        case .file(let url): await loader.probe(url: url)
+        case .buffer, .preview: break
+        }
     }
 
     func toggle() {
@@ -182,28 +195,39 @@ struct TrackWaveform: View {
 }
 
 /// Thin bars under a waveform marking cues; the active one is full strength and taller. Clicking a bar seeks to it.
+/// Rendered in a single `Canvas` so long transcripts with hundreds/thousands of cues don't instantiate per-cue SwiftUI views.
 struct CueLane: View {
     let cues: [TrackCue]
     let duration: TimeInterval
     var active: Int?
+    /// Optional tint override for the active cue (lets callers keep `cues` constant across playback ticks).
+    var activeTint: Color?
     var onTap: ((TrackCue) -> Void)?
 
     var body: some View {
+        let d = max(duration, cues.last?.end ?? 0, 0.001)
         GeometryReader { geo in
-            let d = max(duration, cues.last?.end ?? 0, 0.001)
-            ZStack(alignment: .leading) {
-                ForEach(cues) { cue in
-                    let x = geo.size.width * cue.start / d
-                    let w = max(2, geo.size.width * (cue.end - cue.start) / d - 1.5)
+            Canvas { ctx, size in
+                let midY = size.height / 2
+                for cue in cues {
+                    let x = size.width * cue.start / d
+                    let w = max(2, size.width * (cue.end - cue.start) / d - 1.5)
                     let on = cue.id == active
-                    Capsule()
-                        .fill(cue.tint.opacity(on ? 1 : 0.38))
-                        .frame(width: w, height: on ? 4 : 3)
-                        .offset(x: x)
-                        .onTapGesture { onTap?(cue) }
+                    let h: CGFloat = on ? 4 : 3
+                    let color = (on ? (activeTint ?? cue.tint) : cue.tint).opacity(on ? 1 : 0.38)
+                    let rect = CGRect(x: x, y: midY - h / 2, width: w, height: h)
+                    ctx.fill(Path(roundedRect: rect, cornerRadius: h / 2), with: .color(color))
                 }
             }
-            .frame(height: 8)
+            .contentShape(Rectangle())
+            .onTapGesture { location in
+                guard let onTap, geo.size.width > 0 else { return }
+                let t = Double(location.x / geo.size.width) * d
+                if let hit = cues.first(where: { t >= $0.start && t <= $0.end })
+                    ?? cues.min(by: { abs(($0.start + $0.end) * 0.5 - t) < abs(($1.start + $1.end) * 0.5 - t) }) {
+                    onTap(hit)
+                }
+            }
         }
         .frame(height: 8)
         .accessibilityHidden(true)

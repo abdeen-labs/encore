@@ -13,7 +13,8 @@ struct PlayerDock: View {
         let nowPlaying = NowPlaying.shared
         if let player = nowPlaying.player {
             PlayerDockBar(title: player.title ?? "Untitled", subtitle: player.subtitle,
-                          peaks: player.waveform ?? loader.peaks, gain: player.waveform.map(WaveformLoader.gain) ?? loader.displayGain,
+                          peaks: player.waveform ?? loader.peaks,
+                          gain: player.waveform != nil ? player.waveformDisplayGain : loader.displayGain,
                           currentTime: player.currentTime, duration: player.duration, isPlaying: player.isPlaying,
                           onToggle: { player.toggle() }, onSeek: { player.seek(to: $0) },
                           onDismiss: { withStageAnimation { nowPlaying.dismiss() } })

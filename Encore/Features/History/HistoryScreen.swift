@@ -199,7 +199,7 @@ private struct HistoryList: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(Self.days(items), id: \.title) { day in
+                        ForEach(model.groupedDays) { day in
                             Section {
                                 ForEach(day.items) { item in
                                     HistoryRow(model: model, item: item)
@@ -303,6 +303,7 @@ private struct HistoryRow: View {
     var body: some View {
         let terms = model.searchTerms
         let style = HistoryKindStyle(item.kind)
+        let metaText = meta
         HStack(alignment: .center, spacing: Theme.Space.m) {
             if model.isSelecting { checkmark }
             KindMark(kind: item.kind)
@@ -318,7 +319,7 @@ private struct HistoryRow: View {
                             .accessibilityLabel("Favorite")
                     }
                 }
-                Text(HistoryHighlight.attributed(meta, terms: terms, base: .textTertiary))
+                Text(HistoryHighlight.attributed(metaText, terms: terms, base: .textTertiary))
                     .textRole(.caption)
                     .lineLimit(1)
                 excerpt(terms)
@@ -326,7 +327,7 @@ private struct HistoryRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             Group {
                 if let g = item.generation {
-                    WaveformPlayer(url: g.audioURL, title: item.title, style: .minimal)
+                    WaveformPlayer(url: g.audioURL, title: item.title, style: .minimal, duration: g.duration)
                 } else {
                     Color.clear.frame(height: 1)
                 }
@@ -357,7 +358,7 @@ private struct HistoryRow: View {
         .onHover { isHovered = $0 }
         .contextMenu { HistoryItemMenu(model: model, item: item) }
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("\(style.name): \(item.title), \(meta)")
+        .accessibilityLabel("\(style.name): \(item.title), \(metaText)")
         .accessibilityAddTraits(isFocused || isSelected ? .isSelected : [])
     }
 

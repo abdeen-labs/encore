@@ -28,6 +28,17 @@ public struct WaveformPeaks: Sendable, Equatable, Codable {
     public var coveredDuration: TimeInterval { min(duration, Double(count) * bucketDuration) }
     public var isComplete: Bool { coveredDuration >= duration - bucketDuration }
 
+    /// Gain that makes the loudest peak fill the drawing height (capped, so near-silence stays flat).
+    public func displayGain() -> Float {
+        guard count > 0 else { return 1 }
+        var hi: Float = 0, lo: Float = 0
+        vDSP_maxv(maxs, 1, &hi, vDSP_Length(count))
+        vDSP_minv(mins, 1, &lo, vDSP_Length(count))
+        let peak = max(hi, -lo)
+        guard peak > 0.0005 else { return 1 }
+        return min(8, 0.92 / peak)
+    }
+
     public init(sampleRate: Double, samplesPerBucket: Int, mins: [Float] = [], maxs: [Float] = [], rms: [Float] = [],
                 duration: TimeInterval) {
         self.sampleRate = sampleRate; self.samplesPerBucket = samplesPerBucket
@@ -39,7 +50,8 @@ public struct WaveformPeaks: Sendable, Equatable, Codable {
     /// Peaks of an in-memory buffer. `samplesPerBucket` defaults to ~5 ms of audio.
     public init(buffer: AudioBuffer, samplesPerBucket: Int? = nil) {
         let spb = Swift.max(1, samplesPerBucket ?? Int((buffer.sampleRate * 0.005).rounded()))
-        var acc = PeakAccumulator(samplesPerBucket: spb)
+        let expected = (buffer.samples.count + spb - 1) / spb
+        var acc = PeakAccumulator(samplesPerBucket: spb, expectedBuckets: expected)
         buffer.samples.withUnsafeBufferPointer { acc.add($0) }
         acc.flush()
         self.init(sampleRate: buffer.sampleRate, samplesPerBucket: spb, mins: acc.mins, maxs: acc.maxs, rms: acc.rms,
@@ -51,10 +63,20 @@ public struct WaveformPeaks: Sendable, Equatable, Codable {
     /// Honors task cancellation.
     public static func compute(fileAt url: URL, bucketsPerSecond: Double = 200,
                                onUpdate: (@Sendable (WaveformPeaks) -> Void)? = nil) async throws -> WaveformPeaks {
+        try await compute(fileAt: url, bucketsPerSecond: bucketsPerSecond, onInfo: nil, onUpdate: onUpdate)
+    }
+
+    /// Streams a media file of any length, also reporting `MediaInfo` via `onInfo` as soon as the file opens
+    /// so callers don't need a separate `AudioReader.probe` pass.
+    public static func compute(fileAt url: URL, bucketsPerSecond: Double = 200,
+                               onInfo: (@Sendable (MediaInfo) -> Void)?,
+                               onUpdate: (@Sendable (WaveformPeaks) -> Void)? = nil) async throws -> WaveformPeaks {
         let reader = try await AudioFileReader(url: url)
+        onInfo?(reader.info)
         let rate = reader.outputSampleRate
         let spb = Swift.max(1, Int((rate / bucketsPerSecond).rounded()))
-        var acc = PeakAccumulator(samplesPerBucket: spb)
+        let expected = reader.expectedFrameCount.map { ($0 + spb - 1) / spb } ?? 0
+        var acc = PeakAccumulator(samplesPerBucket: spb, expectedBuckets: expected)
         let total = reader.info.duration
         var lastUpdate = Date()
         while let chunk = try reader.next() {
@@ -81,21 +103,49 @@ public struct WaveformPeaks: Sendable, Equatable, Codable {
         guard outCount > 0 else { return [] }
         let r = range ?? 0...duration
         let span = r.upperBound - r.lowerBound
-        guard span > 0, bucketDuration > 0 else { return Array(repeating: .zero, count: outCount) }
-        var out = [PeakBucket](); out.reserveCapacity(outCount)
+        guard span > 0, bucketDuration > 0, count > 0 else { return Array(repeating: .zero, count: outCount) }
+        var out = [PeakBucket]()
+        out.reserveCapacity(outCount)
         let startBucket = r.lowerBound / bucketDuration
         let perOut = span / bucketDuration / Double(outCount)
-        for b in 0..<outCount {
-            let lo = Int((startBucket + Double(b) * perOut).rounded(.down))
-            var hi = Int((startBucket + Double(b + 1) * perOut).rounded(.down))
-            hi = Swift.max(hi, lo + 1)
-            let a = Swift.max(0, lo), z = Swift.min(count, hi)
-            guard a < z else { out.append(.zero); continue }
-            var mn: Float = 0, mx: Float = 0, sq: Float = 0
-            mins.withUnsafeBufferPointer { vDSP_minv($0.baseAddress! + a, 1, &mn, vDSP_Length(z - a)) }
-            maxs.withUnsafeBufferPointer { vDSP_maxv($0.baseAddress! + a, 1, &mx, vDSP_Length(z - a)) }
-            rms.withUnsafeBufferPointer { vDSP_measqv($0.baseAddress! + a, 1, &sq, vDSP_Length(z - a)) }
-            out.append(PeakBucket(min: mn, max: mx, rms: sq.squareRoot()))
+        let totalBuckets = count
+        mins.withUnsafeBufferPointer { minsBuf in
+            maxs.withUnsafeBufferPointer { maxsBuf in
+                rms.withUnsafeBufferPointer { rmsBuf in
+                    let minP = minsBuf.baseAddress!
+                    let maxP = maxsBuf.baseAddress!
+                    let rmsP = rmsBuf.baseAddress!
+                    for b in 0..<outCount {
+                        let lo = Int((startBucket + Double(b) * perOut).rounded(.down))
+                        var hi = Int((startBucket + Double(b + 1) * perOut).rounded(.down))
+                        hi = Swift.max(hi, lo + 1)
+                        let a = Swift.max(0, lo), z = Swift.min(totalBuckets, hi)
+                        let len = z - a
+                        if len <= 0 {
+                            out.append(.zero)
+                        } else if len == 1 {
+                            out.append(PeakBucket(min: minP[a], max: maxP[a], rms: rmsP[a]))
+                        } else if len <= 8 {
+                            var mn = minP[a], mx = maxP[a]
+                            var sq = rmsP[a] * rmsP[a]
+                            for k in (a + 1)..<z {
+                                let vMin = minP[k], vMax = maxP[k], vRms = rmsP[k]
+                                if vMin < mn { mn = vMin }
+                                if vMax > mx { mx = vMax }
+                                sq += vRms * vRms
+                            }
+                            out.append(PeakBucket(min: mn, max: mx, rms: (sq / Float(len)).squareRoot()))
+                        } else {
+                            var mn: Float = 0, mx: Float = 0, sq: Float = 0
+                            let vLen = vDSP_Length(len)
+                            vDSP_minv(minP + a, 1, &mn, vLen)
+                            vDSP_maxv(maxP + a, 1, &mx, vLen)
+                            vDSP_measqv(rmsP + a, 1, &sq, vLen)
+                            out.append(PeakBucket(min: mn, max: mx, rms: sq.squareRoot()))
+                        }
+                    }
+                }
+            }
         }
         return out
     }
@@ -107,21 +157,56 @@ struct PeakAccumulator {
     var mins: [Float] = [], maxs: [Float] = [], rms: [Float] = []
     private var curMin: Float = .infinity, curMax: Float = -.infinity, curSq: Float = 0, curCount = 0
 
-    init(samplesPerBucket: Int) { self.samplesPerBucket = samplesPerBucket }
+    init(samplesPerBucket: Int, expectedBuckets: Int = 0) {
+        self.samplesPerBucket = samplesPerBucket
+        if expectedBuckets > 0 {
+            mins.reserveCapacity(expectedBuckets)
+            maxs.reserveCapacity(expectedBuckets)
+            rms.reserveCapacity(expectedBuckets)
+        }
+    }
 
     mutating func add(_ samples: UnsafeBufferPointer<Float>) {
         guard let base = samples.baseAddress else { return }
         var i = 0
         let n = samples.count
-        while i < n {
-            let take = Swift.min(samplesPerBucket - curCount, n - i)
+        let spb = samplesPerBucket
+        let invSpb = 1.0 / Float(spb)
+        // Finish any partial bucket carried from the previous chunk.
+        if curCount > 0 {
+            let take = Swift.min(spb - curCount, n)
             var mn: Float = 0, mx: Float = 0, sq: Float = 0
-            vDSP_minv(base + i, 1, &mn, vDSP_Length(take))
-            vDSP_maxv(base + i, 1, &mx, vDSP_Length(take))
-            vDSP_svesq(base + i, 1, &sq, vDSP_Length(take))
+            let vTake = vDSP_Length(take)
+            vDSP_minv(base, 1, &mn, vTake)
+            vDSP_maxv(base, 1, &mx, vTake)
+            vDSP_svesq(base, 1, &sq, vTake)
             curMin = Swift.min(curMin, mn); curMax = Swift.max(curMax, mx); curSq += sq; curCount += take
-            i += take
-            if curCount == samplesPerBucket { emit() }
+            i = take
+            if curCount == spb { emit() }
+        }
+        // Fast path: full buckets directly into output arrays without branch checks.
+        let vSpb = vDSP_Length(spb)
+        while i + spb <= n {
+            var mn: Float = 0, mx: Float = 0, sq: Float = 0
+            let p = base + i
+            vDSP_minv(p, 1, &mn, vSpb)
+            vDSP_maxv(p, 1, &mx, vSpb)
+            vDSP_svesq(p, 1, &sq, vSpb)
+            mins.append(mn)
+            maxs.append(mx)
+            rms.append((sq * invSpb).squareRoot())
+            i += spb
+        }
+        // Carry any trailing remainder into the next chunk.
+        if i < n {
+            let take = n - i
+            var mn: Float = 0, mx: Float = 0, sq: Float = 0
+            let vTake = vDSP_Length(take)
+            let p = base + i
+            vDSP_minv(p, 1, &mn, vTake)
+            vDSP_maxv(p, 1, &mx, vTake)
+            vDSP_svesq(p, 1, &sq, vTake)
+            curMin = mn; curMax = mx; curSq = sq; curCount = take
         }
     }
 

@@ -100,6 +100,11 @@ public enum HubGlob {
 
     /// Python's `fnmatch.fnmatchcase`: `*`, `?`, `[seq]`, `[!seq]`; an unclosed `[` is literal.
     public static func fnmatchcase(_ name: String, _ pattern: String) -> Bool {
+        if pattern == "*" { return true }
+        // Fast path for ASCII strings (99.9%+ of Hub repo paths) avoids allocating two `[Character]` arrays.
+        if name.utf8.allSatisfy({ $0 < 0x80 }) && pattern.utf8.allSatisfy({ $0 < 0x80 }) {
+            return fnmatchASCII(name, pattern)
+        }
         let n = Array(name), p = Array(pattern)
         // Iterative wildcard matching with backtracking to the last `*`.
         var ni = 0, pi = 0
@@ -126,6 +131,61 @@ public enum HubGlob {
         }
         while pi < p.count, p[pi] == "*" { pi += 1 }
         return pi == p.count
+    }
+
+    private static func fnmatchASCII(_ name: String, _ pattern: String) -> Bool {
+        var nameStr = name
+        var patStr = pattern
+        return nameStr.withUTF8 { n in
+            patStr.withUTF8 { p in
+                var ni = 0, pi = 0
+                var starP = -1, starN = 0
+                let nCount = n.count, pCount = p.count
+                while ni < nCount {
+                    if pi < pCount {
+                        let pb = p[pi]
+                        if pb == 0x2A { // '*'
+                            starP = pi; starN = ni; pi += 1; continue
+                        } else if pb == 0x3F { // '?'
+                            ni += 1; pi += 1; continue
+                        } else if pb == 0x5B { // '['
+                            if let (matched, next) = matchClassASCII(p, pi, n[ni]) {
+                                if matched { ni += 1; pi = next; continue }
+                            } else if n[ni] == 0x5B {
+                                ni += 1; pi += 1; continue
+                            }
+                        } else if pb == n[ni] {
+                            ni += 1; pi += 1; continue
+                        }
+                    }
+                    guard starP >= 0 else { return false }
+                    starN += 1; ni = starN; pi = starP + 1
+                }
+                while pi < pCount, p[pi] == 0x2A { pi += 1 }
+                return pi == pCount
+            }
+        }
+    }
+
+    private static func matchClassASCII(_ p: UnsafeBufferPointer<UInt8>, _ start: Int, _ c: UInt8) -> (Bool, Int)? {
+        var i = start + 1
+        var negate = false
+        let pCount = p.count
+        if i < pCount, p[i] == 0x21 { negate = true; i += 1 } // '!'
+        var first = true
+        var matched = false
+        while i < pCount {
+            if p[i] == 0x5D && !first { return (matched != negate, i + 1) } // ']'
+            first = false
+            if i + 2 < pCount, p[i + 1] == 0x2D, p[i + 2] != 0x5D { // '-'
+                if p[i] <= c && c <= p[i + 2] { matched = true }
+                i += 3
+            } else {
+                if p[i] == c { matched = true }
+                i += 1
+            }
+        }
+        return nil
     }
 
     /// Returns (matched, index after the class) or nil if the class is unclosed.

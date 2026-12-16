@@ -284,8 +284,9 @@ private struct TranscriptView: View {
         let t = record.transcript
         VStack(alignment: .leading, spacing: Theme.Space.m) {
             if let track = model.recordTrack {
+                let baseCues = t.segments.enumerated().map { i, s in TrackCue(id: i, start: s.start, end: s.end, tint: .textSecondary) }
                 PlayheadReader(track: track, segments: t.segments) { active in
-                    WaveformPlayer(track: track, cues: cues(t, active: active), activeCue: active, onCueTap: { track.play(from: $0.start) })
+                    WaveformPlayer(track: track, cues: baseCues, activeCue: active, activeCueTint: .tangerine, onCueTap: { track.play(from: $0.start) })
                 }
             } else {
                 // Information, not a problem to act on: a caption, with the old path in the tooltip.
@@ -324,11 +325,6 @@ private struct TranscriptView: View {
             }
         }
         .stageAnimation(Theme.Motion.standard, value: model.showTimings)
-    }
-
-    /// Segment marks under the waveform: neutral, with only the playing one lit.
-    private func cues(_ t: Transcript, active: Int?) -> [TrackCue] {
-        t.segments.enumerated().map { i, s in TrackCue(id: i, start: s.start, end: s.end, tint: i == active ? .tangerine : .textSecondary) }
     }
 
     private func toolbar(_ t: Transcript) -> some View {
@@ -403,27 +399,42 @@ private struct TimedTranscript: View {
             ScrollView {
                 if let track = model.recordTrack {
                     PlayheadReader(track: track, segments: segments) { active in
-                        rows(active: active, time: track.currentTime)
+                        TimedSegmentList(segments: segments, active: active, activeTrack: track,
+                                         canPlay: true, onSeek: model.seek(to:))
                             .onChange(of: active) { _, a in
                                 guard model.follow, let a, track.isPlaying else { return }
                                 withStageAnimation { proxy.scrollTo(a, anchor: .center) }
                             }
                     }
                 } else {
-                    rows(active: nil, time: 0)
+                    TimedSegmentList(segments: segments, active: nil, activeTrack: nil,
+                                     canPlay: false, onSeek: model.seek(to:))
                 }
             }
             .scrollIndicators(.automatic)
             .surface(.sunken)
         }
     }
+}
 
-    private func rows(active: Int?, time: TimeInterval) -> some View {
+/// Isolated from `track.currentTime`: only re-diffs when `active` segment changes, while the single active row
+/// observes `track.currentTime` for word-level highlighting when word timings are present.
+private struct TimedSegmentList: View {
+    let segments: [Transcript.Segment]
+    let active: Int?
+    let activeTrack: PlaybackTrack?
+    let canPlay: Bool
+    let onSeek: (Transcript.Segment) -> Void
+
+    var body: some View {
         let hours = (segments.last?.end ?? 0) >= 3600
-        return LazyVStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(segments.enumerated()), id: \.offset) { i, s in
-                SegmentRow(segment: s, hours: hours, isActive: i == active, time: i == active ? time : nil,
-                           canPlay: model.recordTrack != nil) { model.seek(to: s) }
+        LazyVStack(alignment: .leading, spacing: 0) {
+            ForEach(segments.indices, id: \.self) { i in
+                let s = segments[i]
+                let isActive = i == active
+                SegmentRow(segment: s, hours: hours, isActive: isActive,
+                           activeTrack: isActive && !(s.words ?? []).isEmpty ? activeTrack : nil,
+                           canPlay: canPlay) { onSeek(s) }
                     .id(i)
             }
         }
@@ -435,8 +446,8 @@ private struct SegmentRow: View {
     let segment: Transcript.Segment
     let hours: Bool
     let isActive: Bool
-    /// The playhead, only for the active row (so the others don't redraw as it moves).
-    let time: TimeInterval?
+    /// Passed only for the active row when word timings exist, so inactive rows never re-render at 30 Hz.
+    let activeTrack: PlaybackTrack?
     let canPlay: Bool
     let onTap: () -> Void
     @State private var hovered = false
@@ -448,10 +459,17 @@ private struct SegmentRow: View {
                     .textRole(.monoSmall, color: isActive ? .tangerineInk : (hovered ? .textSecondary : .textTertiary))
                     .frame(width: hours ? 62 : 44, alignment: .leading)
                 // The words carry their own colors (AttributedString runs win over the role's color).
-                Text(attributed)
-                    .textRole(.script)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true)
+                if let track = activeTrack, let words = segment.words, !words.isEmpty {
+                    ActiveWordsText(words: words, track: track)
+                        .textRole(.script)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text(segment.text.trimmingCharacters(in: .whitespaces))
+                        .textRole(.script, color: isActive ? .textPrimary : .textSecondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if hovered, canPlay {
                     Image(systemName: "play.fill").font(.system(size: 8.5)).foregroundStyle(Color.textSecondary)
                 }
@@ -475,15 +493,18 @@ private struct SegmentRow: View {
         .onHover { hovered = $0 }
         .help(canPlay ? "Play from \(TranscriptFormatterClock.string(segment.start, hours: hours))" : "")
     }
+}
 
-    /// The segment's words; on the active row, the ones already spoken are bright and the current one is lit.
-    private var attributed: AttributedString {
-        let base: Color = isActive ? .textPrimary : .textSecondary
-        guard isActive, let time, let words = segment.words, !words.isEmpty else {
-            var a = AttributedString(segment.text.trimmingCharacters(in: .whitespaces))
-            a.foregroundColor = base
-            return a
-        }
+/// Observes `track.currentTime` solely for the currently playing segment's word highlighting.
+private struct ActiveWordsText: View {
+    let words: [Transcript.Word]
+    let track: PlaybackTrack
+
+    var body: some View {
+        Text(attributed(at: track.currentTime))
+    }
+
+    private func attributed(at time: TimeInterval) -> AttributedString {
         var out = AttributedString()
         for (i, w) in words.enumerated() {
             var piece = AttributedString((i == 0 ? "" : " ") + w.text.trimmingCharacters(in: .whitespaces))
