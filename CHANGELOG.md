@@ -14,6 +14,24 @@ the update.
      "## [x.y] - YYYY-MM-DD" heading just below, so the entries fall under it; then repoint the [Unreleased] link
      and add a link for the new version at the bottom. -->
 
+## [1.3.3] - 2026-12-15
+
+Faster playback, browsing, and loudness finishing across the app, plus a Little Snitch policy and a couple of small fixes.
+
+### Added
+
+- An Internet Access Policy for Little Snitch, explaining the only two connections Encore makes (Hugging Face for model downloads and updates.abdeen.industries for app updates).
+
+### Changed
+
+- Smoother playback and browsing: waveforms cache their geometry during playback, long transcripts only redraw the active line, and scrolling through History no longer decodes every take's audio in the background.
+- Faster finishing and editing: loudness normalization runs over twice as fast on dynamic takes, long scripts and multi-speaker conversations stay responsive as you type, and scanning downloaded models checks repositories in parallel.
+
+### Fixed
+
+- Multi-line text boxes (voice descriptions, sample lines, transcripts, and notes) now inset their text cleanly from the border instead of sitting in the corner.
+- History's delete sheet stays steady while closing instead of briefly flashing "Delete 0 items?".
+
 ## [1.3.2] - 2026-12-03
 
 Delete voice changes right from the Changer, a fix for deleting from History, and a few smaller touches.
@@ -119,7 +137,8 @@ The first release of Encore: local voice AI for Apple Silicon Macs. Everything r
 - Choose from sixteen speech, transcription and voice-changer models, downloaded as you need them.
 - Encore checks for updates and installs them for you.
 
-[Unreleased]: https://github.com/abdeen-labs/encore/compare/v1.3.2...HEAD
+[Unreleased]: https://github.com/abdeen-labs/encore/compare/v1.3.3...HEAD
+[1.3.3]: https://github.com/abdeen-labs/encore/compare/v1.3.2...v1.3.3
 [1.3.2]: https://github.com/abdeen-labs/encore/compare/v1.3.1...v1.3.2
 [1.3.1]: https://github.com/abdeen-labs/encore/compare/v1.3...v1.3.1
 [1.3]: https://github.com/abdeen-labs/encore/compare/v1.2...v1.3
