@@ -795,6 +795,7 @@ struct CreditsSheet: View {
         ("Zstandard", "Meta", "BSD-3-Clause"),
         ("Python", "Python Software Foundation", "PSF-2.0"),
         ("python-build-standalone", "Astral", "MPL-2.0"),
+        ("PortAudio", "Ross Bencina and Phil Burk", "MIT"),
         ("Allo", "Josh Puckett", "OFL-1.1"),
     ]
 

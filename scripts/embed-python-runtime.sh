@@ -50,7 +50,8 @@ if [[ ! -x "$SRC_RUNTIME/bin/python3" ]]; then
 fi
 
 mkdir -p "$RESOURCES/python" "$RESOURCES/PythonHelper/encore_helper"
-# Only what runs: no pip, headers, console-script shims (their shebangs point into the repo) or caches.
+# Only what runs: no pip, headers, console-script shims (their shebangs point into the repo),
+# Windows DLLs (sounddevice ships PortAudio for every platform) or caches.
 # Excluded paths are never deleted from the destination, so precompiled __pycache__ survives between builds.
 rsync -a --delete --filter='. -' "$SRC_RUNTIME/" "$RESOURCES/python/" <<'EOF'
 + /bin/
@@ -66,6 +67,7 @@ rsync -a --delete --filter='. -' "$SRC_RUNTIME/" "$RESOURCES/python/" <<'EOF'
 - /lib/python3.13/site-packages/pip/
 - /lib/python3.13/site-packages/pip-*.dist-info/
 - /lib/python3.13/site-packages/**/tests/
+- /lib/python3.13/site-packages/_sounddevice_data/portaudio-binaries/*.dll
 - __pycache__/
 - *.pyc
 EOF
