@@ -284,4 +284,4 @@ Encore is set in [Allo](https://github.com/joshpuckett/allo) by Josh Puckett, a 
 
 ## License
 
-[MIT](LICENSE). Each model has its own license: OmniVoice is for non-commercial use, and Orpheus asks you to accept its terms on Hugging Face first.
+[MIT](LICENSE). The software Encore includes is listed with its licenses in [LICENSE-THIRD-PARTY.txt](Encore/Resources/LICENSE-THIRD-PARTY.txt). Each model has its own license: OmniVoice is for non-commercial use, and Orpheus asks you to accept its terms on Hugging Face first.

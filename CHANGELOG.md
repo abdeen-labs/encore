@@ -14,6 +14,10 @@ the update.
      "## [x.y] - YYYY-MM-DD" heading just below, so the entries fall under it; then repoint the [Unreleased] link
      and add a link for the new version at the bottom. -->
 
+### Added
+
+- Credits now lists every library Encore includes, with a link to the full license texts.
+
 ## [1.3.3] - 2026-12-15
 
 Faster playback, browsing, and loudness finishing across the app, plus a Little Snitch policy and a couple of small fixes.

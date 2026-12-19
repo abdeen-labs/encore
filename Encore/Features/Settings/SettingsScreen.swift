@@ -783,9 +783,19 @@ struct CreditsSheet: View {
         ("swift-transformers", "Hugging Face", "Apache-2.0"),
         ("swift-huggingface", "Hugging Face", "Apache-2.0"),
         ("huggingface_hub", "Hugging Face", "Apache-2.0"),
+        ("swift-jinja", "Hugging Face", "Apache-2.0"),
         ("GRDB.swift", "Gwendal Roué", "MIT"),
+        ("Sparkle", "Sparkle Project", "MIT"),
+        ("EventSource", "Mattt", "MIT"),
+        ("swift-crypto", "Apple", "Apache-2.0"),
+        ("swift-asn1", "Apple", "Apache-2.0"),
+        ("swift-collections", "Apple", "Apache-2.0"),
+        ("swift-numerics", "Apple", "Apache-2.0"),
+        ("yyjson", "YaoYuan", "MIT"),
+        ("Zstandard", "Meta", "BSD-3-Clause"),
         ("Python", "Python Software Foundation", "PSF-2.0"),
-        ("python-build-standalone", "Astral", "BSD-3-Clause"),
+        ("python-build-standalone", "Astral", "MPL-2.0"),
+        ("Allo", "Josh Puckett", "OFL-1.1"),
     ]
 
     var body: some View {
@@ -797,6 +807,10 @@ struct CreditsSheet: View {
                         Text("Built with").textRole(.section).padding(.bottom, Theme.Space.xs)
                         ForEach(Self.components, id: \.0) { name, author, license in
                             creditRow(name, author, license)
+                        }
+                        if let notices = Bundle.main.url(forResource: "LICENSE-THIRD-PARTY", withExtension: "txt") {
+                            LinkButton(title: "Read the license texts", url: notices)
+                                .padding(.top, Theme.Space.xs)
                         }
                     }
                     VStack(alignment: .leading, spacing: 0) {
