@@ -18,6 +18,10 @@ the update.
 
 - Credits now lists every library Encore includes, with a link to the full license texts.
 
+### Changed
+
+- Encore is now under the Mozilla Public License 2.0 instead of MIT. It's still free and open source.
+
 ## [1.3.3] - 2026-12-15
 
 Faster playback, browsing, and loudness finishing across the app, plus a Little Snitch policy and a couple of small fixes.

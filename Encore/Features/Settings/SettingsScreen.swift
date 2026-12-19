@@ -751,7 +751,7 @@ private struct AboutSection: View {
     @State private var showsCredits = false
 
     var body: some View {
-        SettingsSection(title: "About", subtitle: "Free and open source under the MIT license.") {
+        SettingsSection(title: "About", subtitle: "Free and open source under the Mozilla Public License 2.0.") {
             HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
                 Text("Encore").textRole(.headline)
                 Text(version).textRole(.mono, color: .textTertiary)
