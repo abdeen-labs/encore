@@ -11,8 +11,7 @@ packages, and publishes it.
 - The update host answers `/encore/<file>` with the bucket's object `encore/<file>`. The bucket holds the appcast
   and every release's DMG, `encore/Encore-<version>.dmg`.
 - New users download from `https://encore.abdeen.dev/download`, which the README and the site link to. The site
-  ([abdeen-labs/encore.abdeen.dev](https://github.com/abdeen-labs/encore.abdeen.dev)) reads the appcast every
-  10 minutes and sends that link to the newest DMG it lists, so a release needs no link changed anywhere.
+  (`encore/` in the private `abdeen-labs/app-sites` repo) reads the appcast every 10 minutes and sends that link to the newest DMG it lists, so a release needs no link changed anywhere.
 - Sparkle's EdDSA key signs the appcast (`SURequireSignedFeed`) and each DMG, and Encore checks both against
   `SUPublicEDKey`, the DMG before unpacking it (`SUVerifyUpdateBeforeExtraction`). Once a release is out,
   `SUPublicEDKey` never changes: copies with it can't verify anything signed with another key.
