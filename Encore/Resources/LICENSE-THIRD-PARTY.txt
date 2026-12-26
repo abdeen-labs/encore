@@ -7,7 +7,7 @@ The Python runtime is built by python-build-standalone
 (https://github.com/astral-sh/python-build-standalone). The Python packages
 it carries keep their own license files inside Encore.app, in
 Contents/Resources/python/lib/python3.13/site-packages, in each package's
-.dist-info folder; the two that don't ship one are listed here. The Allo font
+.dist-info folder; the three that don't ship one are listed here. The Allo font
 is under the SIL Open Font License 1.1, in Allo-OFL.txt beside this file.
 Models are downloaded separately, and their licenses are shown in the app.
 
@@ -668,12 +668,13 @@ ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
-swift-transformers, swift-jinja, tokenizers (Python), sentencepiece (Python)
-----------------------------------------------------------------------------
+swift-transformers, swift-jinja, tokenizers (Python), kernels (Python), sentencepiece (Python)
+----------------------------------------------------------------------------------------------
 
 https://github.com/huggingface/swift-transformers
 https://github.com/huggingface/swift-jinja
 https://github.com/huggingface/tokenizers
+https://github.com/huggingface/kernels
 https://github.com/google/sentencepiece
 
                                  Apache License

@@ -4,10 +4,10 @@
 # PythonHelper/requirements.txt. Run once after cloning; run again to pick up newer packages.
 set -euo pipefail
 
-PBS_TAG="20261110"
+PBS_TAG="20261215"
 PY_VERSION="3.13.18"
 PBS_ASSET="cpython-${PY_VERSION}+${PBS_TAG}-aarch64-apple-darwin-install_only_stripped.tar.gz"
-PBS_SHA256="7a2384641584ab9984221fcb0fc9265df465922af71be71410529e2a9c3f0540"
+PBS_SHA256="d48c41b0e03bb060c3a87e18b00e4b1947671fb0286fa6c9066e1637f40c82c8"
 PBS_URL="https://github.com/astral-sh/python-build-standalone/releases/download/${PBS_TAG}/${PBS_ASSET//+/%2B}"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

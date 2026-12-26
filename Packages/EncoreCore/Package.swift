@@ -15,10 +15,10 @@ let package = Package(
         .executable(name: "encore-cli", targets: ["encore-cli"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/Neywa-Labs/mlx-audio-swift.git", from: "0.2.1"),
+        .package(url: "https://github.com/Neywa-Labs/mlx-audio-swift.git", from: "0.2.2"),
         .package(url: "https://github.com/huggingface/swift-transformers.git", from: "1.4.0"),
-        .package(url: "https://github.com/groue/GRDB.swift.git", from: "7.12.0"),
-        .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.10.1"),
+        .package(url: "https://github.com/groue/GRDB.swift.git", from: "7.12.1"),
+        .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.11.1"),
     ],
     targets: [
         .target(
