@@ -88,7 +88,7 @@
         "INFOPLIST_FILE": "Config/Info.plist",
         "INFOPLIST_KEY_CFBundleDisplayName": "Encore",
         "INFOPLIST_KEY_LSApplicationCategoryType": "public.app-category.developer-tools",
-        "INFOPLIST_KEY_NSHumanReadableCopyright": "© 2026 Abdeen Industries",
+        "INFOPLIST_KEY_NSHumanReadableCopyright": "© 2027 Abdeen Industries",
         "INFOPLIST_KEY_NSMicrophoneUsageDescription": "Encore records your microphone to capture reference clips for voice cloning and audio to transcribe. Recordings stay on this Mac.",
         "LD_RUNPATH_SEARCH_PATHS": [
           "$(inherited)",
@@ -123,7 +123,7 @@
         "DEVELOPMENT_TEAM": "38U4X64GHV",
         "ENABLE_HARDENED_RUNTIME": "YES",
         "GENERATE_INFOPLIST_FILE": "YES",
-        "INFOPLIST_KEY_NSHumanReadableCopyright": "© 2026 Abdeen Industries",
+        "INFOPLIST_KEY_NSHumanReadableCopyright": "© 2027 Abdeen Industries",
         "INFOPLIST_KEY_NSPrincipalClass": "EncoreDockTilePlugin.EncoreDockTilePlugin",
         "MARKETING_VERSION": "1.3.3",
         "PRODUCT_BUNDLE_IDENTIFIER": "dev.abdeen.encore.docktileplugin",

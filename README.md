@@ -286,7 +286,7 @@ Encore is set in [Allo](https://github.com/joshpuckett/allo) by Josh Puckett, a 
 
 [Mozilla Public License 2.0](LICENSE). The software Encore includes is listed with its licenses in [LICENSE-THIRD-PARTY.txt](Encore/Resources/LICENSE-THIRD-PARTY.txt). Each model has its own license: OmniVoice is for non-commercial use, and Orpheus asks you to accept its terms on Hugging Face first.
 
-Copyright 2026 Abdeen Industries
+Copyright 2027 Abdeen Industries
 
 This Source Code Form is subject to the terms of the Mozilla Public License,
 v. 2.0. If a copy of the MPL was not distributed with this file, You can
